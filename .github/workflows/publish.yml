@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - "main.go"
+      - "update.go"
+      - "update_restart_linux.go"
+      - "update_restart_windows.go"
+      - "update_restart_other.go"
       - "go.mod"
       - "go.sum"
       - "install-n1.sh"
@@ -15,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: baya-rolling-release
+  group: baya-release
   cancel-in-progress: true
 
 jobs:
@@ -29,31 +33,61 @@ jobs:
           go-version: "1.23.x"
           cache: true
 
+      - name: Read semantic application version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^[[:space:]]*appVersion = "\([^"]*\)".*/\1/p' update.go | head -n 1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid appVersion: $version" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Build Windows and N1 ARM64
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o release/baya-windows-amd64.exe .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o release/baya-linux-arm64 .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.buildVersion=${{ steps.version.outputs.version ${{" -o release/baya-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.buildVersion=${{ steps.version.outputs.version ${{" -o release/baya-linux-arm64 .
           cp install-n1.sh release/install-n1.sh
           (cd release && sha256sum baya-windows-amd64.exe baya-linux-arm64 install-n1.sh > SHA256SUMS.txt)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: baya-release-binaries
+          name: baya-v${{ steps.version.outputs.version ${{-binaries
           path: release/*
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish rolling latest release
+      - name: Publish semantic versioned release
+        id: versioned_release
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: baya-bdd9649bed1731de6a7a59586b235a7dcc18b8db
-          name: baya build baya-bdd9649bed1731de6a7a59586b235a7dcc18b8db (N1 installer fix)
-          target_commitish: ${{ github.sha }}
+          token: ${{ secrets.BAYA_RELEASE_TOKEN || github.token ${{
+          tag_name: v${{ steps.version.outputs.version ${{
+          name: baya v${{ steps.version.outputs.version ${{
+          target_commitish: ${{ github.sha ${{
           make_latest: true
           prerelease: false
+          overwrite_files: true
+          files: |
+            release/baya-windows-amd64.exe
+            release/baya-linux-arm64
+            release/install-n1.sh
+            release/SHA256SUMS.txt
+
+      - name: Update existing release if GitHub does not permit creating a new release
+        if: steps.versioned_release.outcome == 'failure'
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ github.token ${{
+          tag_name: baya-bdd9649bed1731de6a7a59586b235a7dcc18b8db
+          name: baya v${{ steps.version.outputs.version ${{
+          target_commitish: ${{ github.sha ${{
+          make_latest: true
+          prerelease: false
+          overwrite_files: true
           files: |
             release/baya-windows-amd64.exe
             release/baya-linux-arm64
