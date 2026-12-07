@@ -143,22 +143,22 @@ func TestParseSlotsTcBoxWithoutUpMessageIsUnknown(t *testing.T) {
 }
 
 func TestParseLoadTimeListCall(t *testing.T) {
-	onclick := `loadTimeList(this,'苏州市华夏口腔医院','口腔颌面外科专家门诊','桑磊','上午','2026/12/19','0.0','0.0','15.0','院方说明,含逗号')`
+	onclick := `loadTimeList(this,'测试医院','测试科室','测试医生','上午','2026/12/19','0.0','0.0','15.0','院方说明,含逗号')`
 	got, err := parseLoadTimeListCall(onclick)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.DoctorName != "桑磊" || got.WorkDate != "2026/12/19" || got.WorkType != "上午" || got.Remark != "院方说明,含逗号" {
+	if got.DoctorName != "测试医生" || got.WorkDate != "2026/12/19" || got.WorkType != "上午" || got.Remark != "院方说明,含逗号" {
 		t.Fatalf("unexpected candidate: %+v", got)
 	}
 }
 
 func TestParseSchedulePageExtractsActualButtons(t *testing.T) {
-	task := Task{HospName: "苏州市华夏口腔医院", DoctorName: "桑磊", DepartName: "口腔颌面外科专家门诊"}
+	task := Task{HospName: "测试医院", DoctorName: "测试医生", DepartName: "测试科室"}
 	body := `<table id="pipetable"><tr><th><div class="fontRed1">2026-12-19</div></th></tr>
-<tr class="trtr"><td>桑磊</td><td>口腔颌面外科专家门诊</td><td>上午</td>
-<td><input class="btnUnfull" onclick="loadTimeList(this,'苏州市华夏口腔医院','口腔颌面外科专家门诊','桑磊','上午','2026/12/19','0.0','0.0','15.0','')"/></td></tr>
-<tr class="trtr2"><td>下午</td><td><input class="btnUnfull" onclick="loadTimeList(this,'苏州市华夏口腔医院','口腔颌面外科专家门诊','桑磊','下午','2026/12/19','0.0','0.0','15.0','')"/></td></tr>
+<tr class="trtr"><td>测试医生</td><td>测试科室</td><td>上午</td>
+<td><input class="btnUnfull" onclick="loadTimeList(this,'测试医院','测试科室','测试医生','上午','2026/12/19','0.0','0.0','15.0','')"/></td></tr>
+<tr class="trtr2"><td>下午</td><td><input class="btnUnfull" onclick="loadTimeList(this,'测试医院','测试科室','测试医生','下午','2026/12/19','0.0','0.0','15.0','')"/></td></tr>
 </table><span>共 <span>1</span> 页</span>`
 	candidates, pages, err := parseSchedulePage(body, task)
 	if err != nil {
