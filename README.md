@@ -57,7 +57,7 @@ go build ./...
 ## 当前已知限制
 
 - 医院/科室/医生通过排班 HTML 按配置过滤；`schedule_dept_query` 是发送给接口的可选科室搜索词，留空表示不限制，`depart_name` 是本地精确过滤条件。
-- 号源卡片使用 `tc_box` 和 `upMessage(startTime,endTime,totalNum,num)`；只有 `num < totalNum` 才判断有余号。若 `num > totalNum`，程序将整轮标记为未知/异常，不猜测参数方向。
+- 号源卡片使用 `tc_box` 和 `upMessage(startTime,endTime,totalNum,num)`；严格遵循页面逻辑：只有 `num < totalNum` 才判断有余号；`num >= totalNum` 一律按红色/不可预约处理。`num > totalNum` 可能是现场加号等造成的超计划计数，不是解析失败，也绝不会被误判为有号。
 - Cookie 过期检测目前按用户提供的两段正文文本识别；仍需用真实失效响应 fixture 验证。
 - Windows 的本地文件权限语义与 Unix 不同；请给 `config.json` 所在目录设置仅当前用户可读写的权限。
 - 请先确认苏州 12320 网站使用规则允许这种低频只读查询；若页面明确禁止自动化访问，应停止运行。
