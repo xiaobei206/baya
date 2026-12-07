@@ -1,5 +1,6 @@
 {
-  "web_addr": "127.0.0.1:8080",
+  "web_addr": "127.0.0.1:12320",
+  "allow_lan": false,
   "endpoint": "http://www.jssz12320.cn/hrs/register_loadTimeList",
   "schedule_endpoint": "http://www.jssz12320.cn/hrs/load_doc_schedule",
   "allow_insecure_http": false,
