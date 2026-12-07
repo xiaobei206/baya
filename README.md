@@ -2,7 +2,7 @@
 
 这是一个本机运行的 Go 监控原型：使用用户本人登录后取得的 Cookie，定时读取指定医院/医生的排班状态；检测到新出现的可预约时段时通过 QQ 邮箱提醒。程序**只读取和提醒，不自动提交挂号**。
 
-> 当前版本不是已验证可用的正式版。`register_loadTimeList`、请求参数、`tc_box` 和 `upMsg(...)` 解析格式来自开发阶段提供的初步实测描述，尚未用一份脱敏 HAR/真实响应 fixture 在本项目中独立复核。首次运行前必须先拿脱敏请求与响应核对参数和解析器。
+> 当前版本不是正式版。已根据页面脚本和脱敏结构信息实现两级只读查询：先 POST `/hrs/load_doc_schedule` 读取排班 HTML，再从 `input[onclick*=loadTimeList]` 提取日期/时段/费用参数，最后 POST `/hrs/register_loadTimeList` 读取悬浮卡片 HTML。排班详情解析按页面函数 `upMessage(startTime,endTime,totalNum,num)` 的真实参数顺序处理；尚需使用不含 Cookie/个人信息的真实响应样本复核。
 
 ## 安全边界
 
@@ -33,7 +33,8 @@
 - `interval_min_sec` / `interval_max_sec`：两轮完整巡检之间的随机等待秒数，最小值强制为 180 秒；默认 300–420 秒。
 - `request_gap_ms`：相邻接口请求的间隔，最小强制 1000 毫秒；默认 1200 毫秒。
 - `days_ahead`：自动扫描今天起未来 N 天，范围 1–60；`dates` 非空时使用显式日期，格式 `YYYY/MM/DD`。
-- `work_types`：目前按接口字段发送，例如 `上午`、`下午`；必须与你的页面实际请求参数一致。
+- `reg_type`：排班日历接口的挂号类别，页面实测示例为 `2`。
+- `schedule_dept_query`：排班接口的 `deptName` 搜索字段，页面示例为空字符串；`depart_name` 用于从返回 HTML 中筛选目标科室。
 - `smtp`：QQ 邮箱 SMTP_SSL 465；`auth_code` 填 QQ 邮箱生成的 SMTP 授权码，不是网页登录密码。
 
 示例医院、科室、医生和费用参数只是占位符。请从本人浏览器的请求 Payload 中核实，不能直接假设示例值适用于你的目标医生。
@@ -55,8 +56,8 @@ go build ./...
 
 ## 当前已知限制
 
-- 未验证医院/科室/医生参数和收费字段是否完整；需使用脱敏 HAR 或已脱敏的接口响应核对。
-- `tc_box` 和 `upMsg(start,end,total,booked)` 是暂定响应指纹。如果真实响应不同，程序会报“响应结构无法识别”，不会误报无号。
+- 医院/科室/医生通过排班 HTML 按配置过滤；`schedule_dept_query` 是发送给接口的可选科室搜索词，留空表示不限制，`depart_name` 是本地精确过滤条件。
+- 号源卡片使用 `tc_box` 和 `upMessage(startTime,endTime,totalNum,num)`；只有 `num < totalNum` 才判断有余号。若 `num > totalNum`，程序将整轮标记为未知/异常，不猜测参数方向。
 - Cookie 过期检测目前按用户提供的两段正文文本识别；仍需用真实失效响应 fixture 验证。
 - Windows 的本地文件权限语义与 Unix 不同；请给 `config.json` 所在目录设置仅当前用户可读写的权限。
 - 请先确认苏州 12320 网站使用规则允许这种低频只读查询；若页面明确禁止自动化访问，应停止运行。
