@@ -1385,7 +1385,7 @@ const pageHTML = `<!doctype html>
 <style>
 :root{font-family:system-ui,"Microsoft YaHei",sans-serif;color:#20242b;background:#f4f6f8}body{max-width:980px;margin:24px auto;padding:0 14px}
 .card{background:#fff;border:1px solid #e4e7ec;border-radius:12px;padding:18px 20px;margin:0 0 14px;box-shadow:0 2px 8px #1018280a}
-h1{font-size:23px;margin:0 0 5px}h2{font-size:18px;margin:0 0 12px}.muted{color:#667085;font-size:13px}.status{display:inline-block;padding:4px 10px;border-radius:20px;background:#eef2f6;font-size:13px;font-weight:600}.ok{background:#e6f4ea;color:#137333}.bad{background:#fce8e6;color:#b3261e}
+h1{font-size:23px;margin:0 0 5px}h2{font-size:18px;margin:0 0 12px}.muted{color:#667085;font-size:13px}.topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}.headertools{display:flex;align-items:center;gap:8px;flex-shrink:0}.versiontag{display:inline-block;padding:5px 9px;border:1px solid #d0d5dd;border-radius:7px;background:#f9fafb;color:#344054;font-size:12px;font-weight:700;white-space:nowrap}.settingsmenu{position:relative}.settingsmenu>summary{list-style:none;cursor:pointer;border:1px solid #cbd2dc;border-radius:8px;padding:7px 11px;font-size:14px;font-weight:600;background:#fff;white-space:nowrap}.settingsmenu>summary::-webkit-details-marker{display:none}.settingspanel{position:absolute;right:0;top:40px;width:min(350px,calc(100vw - 44px));z-index:20;background:#fff;border:1px solid #d0d5dd;border-radius:12px;padding:14px;box-shadow:0 12px 32px #10182824}.settingspanel p{margin:6px 0 8px;line-height:1.5}.settingspanel hr{border:0;border-top:1px solid #eaecf0;margin:14px 0}.settingspanel button{width:100%;margin:6px 0 0}.settingspanel input[type=file]{font-size:12px;padding:8px}.status{display:inline-block;padding:4px 10px;border-radius:20px;background:#eef2f6;font-size:13px;font-weight:600}.ok{background:#e6f4ea;color:#137333}.bad{background:#fce8e6;color:#b3261e}
 input,select{box-sizing:border-box;width:100%;padding:10px 11px;border:1px solid #cbd2dc;border-radius:8px;font-size:15px;background:white}
 label{display:block;font-size:13px;font-weight:600;margin:9px 0 5px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}.grid.four{grid-template-columns:repeat(4,minmax(0,1fr))}
 button{border:0;border-radius:8px;background:#175cd3;color:white;padding:10px 15px;font-size:14px;cursor:pointer;margin:10px 8px 0 0}button.secondary{background:#475467}button.danger{background:#b42318}
@@ -1396,8 +1396,15 @@ textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical;paddi
 @media(max-width:680px){.grid,.grid.two,.grid.four{grid-template-columns:1fr 1fr}body{margin:12px auto}.card{padding:15px}}
 </style></head><body>
 <div class="card">
-<h1>苏州 12320 号源雷达</h1>
-<div class="muted">只读排班查询 · 发现有号提醒 · 最终由你在官方页面手动预约</div>
+<div class="topbar"><div><h1>苏州 12320 号源雷达</h1>
+<div class="muted">只读排班查询 · 发现有号提醒 · 最终由你在官方页面手动预约</div></div>
+<div class="headertools"><span class="versiontag">v{{.Version}}</span><details class="settingsmenu"><summary>⚙ 设置</summary><div class="settingspanel">
+<strong>程序更新</strong><p class="muted">当前版本 v{{.Version}}。检查 GitHub 最新版本，有更新时自动下载、校验并重启。</p>
+<form method="POST" action="/update/check"><button type="submit">检查更新</button></form>
+<hr><strong>上传更新</strong><p class="muted">上传从 GitHub Release 下载的当前设备程序文件。N1 请选择 baya-linux-arm64，Windows 请选择 baya-windows-amd64.exe。</p>
+<form method="POST" action="/update/upload" enctype="multipart/form-data"><input type="file" name="update_file" required accept=".exe,.bin,application/octet-stream"><button class="secondary" type="submit">上传更新文件</button></form>
+<p class="muted">更新前自动备份当前程序；仅接受与本设备系统和 CPU 架构匹配的二进制文件。</p>
+</div></details></div></div>
 <p>运行状态：<span class="status {{if .Paused}}bad{{else}}ok{{end}}">{{.Status}}</span>
 <span class="muted">　Cookie：{{if .CookieSet}}已导入{{else}}未导入{{end}}　最后查询：{{.LastCheck}}</span></p>
 <div class="muted">{{.LastSummary}}</div>
@@ -1479,6 +1486,7 @@ textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical;paddi
 </body></html>`
 
 type dashboardData struct {
+	Version string
 	Paused bool
 	Status string
 	CookieSet bool
@@ -1531,7 +1539,7 @@ func (a *App) webHandler() (http.Handler, error) {
 		lastCheckText := "尚未巡检"
 		if !lastCheck.IsZero() { lastCheckText = lastCheck.Format("2006-01-02 15:04:05") }
 		data := dashboardData{
-			Paused: paused, Status: status, CookieSet: strings.TrimSpace(cfg.Cookie) != "",
+			Version: appVersion, Paused: paused, Status: status, CookieSet: strings.TrimSpace(cfg.Cookie) != "",
 			CookieTime: cookieUpdated, CookieAge: cookieAge, LastCheck: lastCheckText, LastSummary: lastSummary, Message: message,
 			Hospital: task.HospName, Department: task.DepartName, Doctor: task.DoctorName,
 			Slots: slots, SlotCount: len(slots), AvailableCount: countAvailable(slots),
@@ -1545,6 +1553,8 @@ func (a *App) webHandler() (http.Handler, error) {
 		setSecurityHeaders(w)
 		_ = tmpl.Execute(w, data)
 	})
+	mux.HandleFunc("/update/check", a.handleUpdateCheck)
+	mux.HandleFunc("/update/upload", a.handleUpdateUpload)
 	mux.HandleFunc("/cookie", func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil { http.Error(w, "表单无效", http.StatusBadRequest); return }
 		if err := a.updateCookie(r.FormValue("raw")); err != nil { a.setUIMessage(err.Error()) } else { a.setUIMessage("Cookie 已保存；监控将按计划运行") }
