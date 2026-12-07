@@ -2,12 +2,16 @@
   "web_addr": "0.0.0.0:12320",
   "endpoint": "http://www.jssz12320.cn/hrs/register_loadTimeList",
   "schedule_endpoint": "http://www.jssz12320.cn/hrs/load_doc_schedule",
-  "allow_insecure_http": false,
+  "allow_insecure_http": true,
   "cookie": "",
   "interval_min_sec": 300,
   "interval_max_sec": 420,
   "request_gap_ms": 1200,
   "days_ahead": 14,
+  "quiet_mode": "hourly",
+  "quiet_start": "23:00",
+  "quiet_end": "07:00",
+  "quiet_interval_sec": 3600,
   "tasks": [
     {
       "hosp_name": "请填写医院名称",
