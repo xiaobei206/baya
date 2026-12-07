@@ -68,8 +68,6 @@ type Task struct {
 	ClinicFee   string   `json:"clinic_fee"`
 	RegisterFee string   `json:"register_fee"`
 	ExpertFee   string   `json:"expert_fee"`
-	WorkTypes   []string `json:"work_types"`
-	Dates       []string `json:"dates"`
 }
 
 type SMTPConfig struct {
@@ -231,9 +229,6 @@ func validateConfig(cfg Config) error {
 	for i, task := range cfg.Tasks {
 		if strings.TrimSpace(task.HospName) == "" || strings.TrimSpace(task.DepartName) == "" || strings.TrimSpace(task.DoctorName) == "" {
 			return fmt.Errorf("tasks[%d] 缺少医院、科室或医生名称", i)
-		}
-		if len(task.WorkTypes) == 0 {
-			return fmt.Errorf("tasks[%d] 至少配置一个 work_types（上午/下午）", i)
 		}
 	}
 	return nil
