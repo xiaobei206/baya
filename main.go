@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"html/template"
 	"io"
 	"log"
@@ -30,6 +31,7 @@ import (
 const (
 	defaultWebAddr  = "127.0.0.1:8080"
 	defaultEndpoint = "http://www.jssz12320.cn/hrs/register_loadTimeList"
+	defaultScheduleEndpoint = "http://www.jssz12320.cn/hrs/load_doc_schedule"
 	appointmentURL  = "http://www.jssz12320.cn/hrs/step01"
 	maxResponseSize = 2 << 20
 )
@@ -45,6 +47,7 @@ var (
 type Config struct {
 	WebAddr           string     `json:"web_addr"`
 	Endpoint          string     `json:"endpoint"`
+	ScheduleEndpoint  string     `json:"schedule_endpoint"`
 	AllowInsecureHTTP bool       `json:"allow_insecure_http"`
 	Cookie            string     `json:"cookie"`
 	CookieUpdated     string     `json:"cookie_updated_at,omitempty"`
@@ -61,6 +64,8 @@ type Task struct {
 	HospName    string   `json:"hosp_name"`
 	DepartName  string   `json:"depart_name"`
 	DoctorName  string   `json:"doctor_name"`
+	RegType     int      `json:"reg_type"`
+	ScheduleDeptQuery string `json:"schedule_dept_query"`
 	ClinicFee   string   `json:"clinic_fee"`
 	RegisterFee string   `json:"register_fee"`
 	ExpertFee   string   `json:"expert_fee"`
@@ -121,7 +126,8 @@ type App struct {
 func defaultConfig() Config {
 	return Config{
 		WebAddr:        defaultWebAddr,
-		Endpoint:       defaultEndpoint,
+		Endpoint:         defaultEndpoint,
+		ScheduleEndpoint: defaultScheduleEndpoint,
 		IntervalMinSec: 300,
 		IntervalMaxSec: 420,
 		RequestGapMs:   1200,
@@ -160,6 +166,14 @@ func applyDefaults(cfg *Config) {
 	if cfg.Endpoint == "" {
 		cfg.Endpoint = defaultEndpoint
 	}
+	if cfg.ScheduleEndpoint == "" {
+		cfg.ScheduleEndpoint = defaultScheduleEndpoint
+	}
+	for i := range cfg.Tasks {
+		if cfg.Tasks[i].RegType == 0 {
+			cfg.Tasks[i].RegType = 2
+		}
+	}
 	if cfg.IntervalMinSec < 180 {
 		cfg.IntervalMinSec = 300
 	}
@@ -183,19 +197,31 @@ func applyDefaults(cfg *Config) {
 	}
 }
 
+func validate12320Endpoint(raw, expectedPath string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() != "www.jssz12320.cn" || u.Path != expectedPath || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("仅允许 www.jssz12320.cn%s，避免把 Cookie 发往其他地址", expectedPath)
+	}
+	if u.Port() != "" && !((u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443")) {
+		return errors.New("不允许自定义端口")
+	}
+	return nil
+}
+
 func validateConfig(cfg Config) error {
 	if !isLoopbackListenAddr(cfg.WebAddr) {
 		return fmt.Errorf("web_addr 必须绑定本机回环地址（例如 %s），禁止直接暴露到局域网", defaultWebAddr)
 	}
-	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || u.Hostname() != "www.jssz12320.cn" || u.Path != "/hrs/register_loadTimeList" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return errors.New("endpoint 仅允许 www.jssz12320.cn/hrs/register_loadTimeList，避免把 Cookie 发往其他地址")
+	if err := validate12320Endpoint(cfg.ScheduleEndpoint, "/hrs/load_doc_schedule"); err != nil {
+		return fmt.Errorf("schedule_endpoint: %w", err)
 	}
-	if u.Port() != "" && !((u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443")) {
-		return errors.New("endpoint 不允许自定义端口")
+	if err := validate12320Endpoint(cfg.Endpoint, "/hrs/register_loadTimeList"); err != nil {
+		return fmt.Errorf("endpoint: %w", err)
 	}
-	if u.Scheme == "http" && !cfg.AllowInsecureHTTP && (cfg.Cookie != "" || len(cfg.Tasks) > 0) {
-		return errors.New("当前接口是 HTTP，Cookie 会明文传输；确认网站没有 HTTPS 接口并接受风险后，在 config.json 中显式设置 allow_insecure_http=true")
+	scheduleURL, _ := url.Parse(cfg.ScheduleEndpoint)
+	detailURL, _ := url.Parse(cfg.Endpoint)
+	if (scheduleURL.Scheme == "http" || detailURL.Scheme == "http") && !cfg.AllowInsecureHTTP && (cfg.Cookie != "" || len(cfg.Tasks) > 0) {
+		return errors.New("当前接口使用 HTTP，Cookie 会明文传输；确认网站没有 HTTPS 接口并接受风险后，在 config.json 中显式设置 allow_insecure_http=true")
 	}
 	if cfg.IntervalMinSec < 180 || cfg.IntervalMaxSec < cfg.IntervalMinSec || cfg.RequestGapMs < 1000 {
 		return errors.New("轮询间隔至少 180 秒，请求间隔至少 1000 毫秒")
@@ -461,52 +487,269 @@ func chinaLocation() *time.Location {
 	return time.FixedZone("Asia/Shanghai", 8*60*60)
 }
 
-func parseSlots(body string, task Task, workDate, workType string) ([]AvailableSlot, int, error) {
+type ScheduleCandidate struct {
+	HospName    string
+	DepartName  string
+	DoctorName  string
+	WorkType    string
+	WorkDate    string
+	ClinicFee   string
+	RegisterFee string
+	ExpertFee   string
+	Remark      string
+}
+
+var (
+	inputTagRE     = regexp.MustCompile("(?is)<input\\b[^>]*>")
+	attrValueRE    = regexp.MustCompile("(?is)\\b([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
+	loadCallRE     = regexp.MustCompile("(?is)loadTimeList\\s*\\((.*)\\)")
+	upMessageRE    = regexp.MustCompile("(?i)upMessage\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*['\"]([^'\"]+)['\"]\\s*,\\s*['\"]?(\\d+)['\"]?\\s*,\\s*['\"]?(\\d+)['\"]?\\s*\\)")
+	totalPagesRE   = regexp.MustCompile("(?is)共\\s*<span[^>]*>\\s*(\\d+)\\s*</span>\\s*页")
+	pipetableRE    = regexp.MustCompile("(?is)<table\\b[^>]*\\bid\\s*=\\s*['\"]pipetable['\"][^>]*>")
+)
+
+func htmlAttribute(tag, wanted string) string {
+	for _, m := range attrValueRE.FindAllStringSubmatch(tag, -1) {
+		if strings.EqualFold(m[1], wanted) {
+			return html.UnescapeString(firstNonEmpty(m[2], m[3], m[4]))
+		}
+	}
+	return ""
+}
+
+func splitJSArguments(s string) ([]string, error) {
+	var args []string
+	start := 0
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == ',' {
+			args = append(args, strings.TrimSpace(s[start:i]))
+			start = i + 1
+		}
+	}
+	if quote != 0 {
+		return nil, errors.New("onclick 参数引号未闭合")
+	}
+	args = append(args, strings.TrimSpace(s[start:]))
+	return args, nil
+}
+
+func unquoteJSArgument(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && ((value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"')) {
+		quote := value[0]
+		inner := value[1 : len(value)-1]
+		var b strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i++
+				switch inner[i] {
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				case '\\', '\'', '"':
+					b.WriteByte(inner[i])
+				default:
+					b.WriteByte(inner[i])
+				}
+				continue
+			}
+			if inner[i] == quote {
+				return "", errors.New("onclick 字符串包含未转义引号")
+			}
+			b.WriteByte(inner[i])
+		}
+		return html.UnescapeString(b.String()), nil
+	}
+	return html.UnescapeString(value), nil
+}
+
+func parseLoadTimeListCall(onclick string) (ScheduleCandidate, error) {
+	var result ScheduleCandidate
+	match := loadCallRE.FindStringSubmatch(onclick)
+	if len(match) != 2 {
+		return result, errors.New("没有找到 loadTimeList 调用")
+	}
+	args, err := splitJSArguments(match[1])
+	if err != nil {
+		return result, err
+	}
+	if len(args) < 10 {
+		return result, fmt.Errorf("loadTimeList 参数不足：得到 %d 项，预期至少 10 项", len(args))
+	}
+	values := make([]string, 9)
+	for i := 1; i <= 9; i++ {
+		values[i-1], err = unquoteJSArgument(args[i])
+		if err != nil {
+			return result, fmt.Errorf("解析 loadTimeList 第 %d 项参数：%w", i+1, err)
+		}
+	}
+	result = ScheduleCandidate{
+		HospName: values[0], DepartName: values[1], DoctorName: values[2],
+		WorkType: values[3], WorkDate: values[4], ClinicFee: values[5],
+		RegisterFee: values[6], ExpertFee: values[7], Remark: values[8],
+	}
+	if result.HospName == "" || result.DoctorName == "" || result.WorkDate == "" {
+		return ScheduleCandidate{}, errors.New("loadTimeList 调用缺少医院、医生或日期")
+	}
+	if result.WorkType != "上午" && result.WorkType != "下午" {
+		return ScheduleCandidate{}, fmt.Errorf("未知时段：%q", result.WorkType)
+	}
+	if _, err := time.ParseInLocation("2006/01/02", result.WorkDate, chinaLocation()); err != nil {
+		return ScheduleCandidate{}, fmt.Errorf("排班日期无效：%q", result.WorkDate)
+	}
+	return result, nil
+}
+
+func parseSchedulePage(body string, task Task) ([]ScheduleCandidate, int, error) {
+	if strings.Contains(body, "请重新登录") || strings.Contains(body, "无效操作") {
+		return nil, 0, errSessionExpired
+	}
+	if !pipetableRE.MatchString(body) {
+		return nil, 0, errUnexpectedBody
+	}
+	totalPages := 1
+	if m := totalPagesRE.FindStringSubmatch(body); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 100 {
+			totalPages = n
+		}
+	}
+	candidates := make([]ScheduleCandidate, 0)
+	seen := make(map[string]bool)
+	for _, tag := range inputTagRE.FindAllString(body, -1) {
+		onclick := htmlAttribute(tag, "onclick")
+		if onclick == "" || !strings.Contains(strings.ToLower(onclick), "loadtimelist") {
+			continue
+		}
+		candidate, err := parseLoadTimeListCall(onclick)
+		if err != nil {
+			return nil, totalPages, fmt.Errorf("解析排班按钮失败：%w", err)
+		}
+		if candidate.HospName != task.HospName || candidate.DoctorName != task.DoctorName {
+			continue
+		}
+		if task.DepartName != "" && candidate.DepartName != task.DepartName {
+			continue
+		}
+		key := strings.Join([]string{candidate.HospName, candidate.DepartName, candidate.DoctorName, candidate.WorkDate, candidate.WorkType}, "|")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		candidates = append(candidates, candidate)
+	}
+	return candidates, totalPages, nil
+}
+
+func (a *App) querySchedulePage(cookie string, task Task, weekth, pageNum int) ([]ScheduleCandidate, int, error) {
+	form := url.Values{}
+	form.Set("docName", task.DoctorName)
+	form.Set("deptName", task.ScheduleDeptQuery)
+	form.Set("hospName", task.HospName)
+	form.Set("regType", strconv.Itoa(task.RegType))
+	form.Set("weekth", strconv.Itoa(weekth))
+	form.Set("page.pageNum", strconv.Itoa(pageNum))
+
+	a.mu.RLock()
+	endpoint := a.cfg.ScheduleEndpoint
+	a.mu.RUnlock()
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, 0, err
+	}
+	target, _ := url.Parse(endpoint)
+	origin := target.Scheme + "://" + target.Host
+	req.Header.Set("Accept", "text/html, */*; q=0.01")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Referer", origin+"/hrs/step03.action")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36")
+	req.Header.Set("Cookie", cookie)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(body) > maxResponseSize {
+		return nil, 0, errors.New("排班页面响应超过 2 MiB")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("排班查询返回 HTTP %d", resp.StatusCode)
+	}
+	return parseSchedulePage(string(body), task)
+}
+
+func parseSlots(body string, candidate ScheduleCandidate) ([]AvailableSlot, int, error) {
 	if strings.Contains(body, "请重新登录") || strings.Contains(body, "无效操作") {
 		return nil, 0, errSessionExpired
 	}
 	if !strings.Contains(body, "tc_box") {
 		return nil, 0, errUnexpectedBody
 	}
-	matches := upMsgRE.FindAllStringSubmatch(body, -1)
+	matches := upMessageRE.FindAllStringSubmatch(body, -1)
 	if len(matches) == 0 {
-		// Until a real empty-schedule response is documented, zero matches is
-		// ambiguous: it may be an empty day or a changed response format.
 		return nil, 0, errUnexpectedBody
 	}
 	available := make([]AvailableSlot, 0, len(matches))
 	for _, m := range matches {
-		total, err1 := strconv.Atoi(m[3])
-		booked, err2 := strconv.Atoi(m[4])
-		if err1 != nil || err2 != nil || total < 0 || booked < 0 || booked > total {
-			return nil, 0, fmt.Errorf("排班人数数据异常: total=%q booked=%q", m[3], m[4])
+		totalNum, err1 := strconv.Atoi(m[3])
+		num, err2 := strconv.Atoi(m[4])
+		if err1 != nil || err2 != nil || totalNum <= 0 || num < 0 || num > totalNum {
+			return nil, 0, fmt.Errorf("排班人数数据异常：totalNum=%q num=%q；按页面 upMessage(totalNum,num) 规则拒绝猜测", m[3], m[4])
 		}
-		if booked >= total {
-			continue
+		if num < totalNum {
+			key := strings.Join([]string{candidate.HospName, candidate.DepartName, candidate.DoctorName, candidate.WorkDate, candidate.WorkType, m[1], m[2]}, "|")
+			available = append(available, AvailableSlot{
+				Key: key, HospName: candidate.HospName, DepartName: candidate.DepartName, DoctorName: candidate.DoctorName,
+				WorkDate: candidate.WorkDate, WorkType: candidate.WorkType, StartTime: m[1], EndTime: m[2],
+				Booked: num, Total: totalNum, Remain: totalNum - num,
+			})
 		}
-		key := strings.Join([]string{task.HospName, task.DepartName, task.DoctorName, workDate, workType, m[1], m[2]}, "|")
-		available = append(available, AvailableSlot{
-			Key: key, HospName: task.HospName, DepartName: task.DepartName, DoctorName: task.DoctorName,
-			WorkDate: workDate, WorkType: workType, StartTime: m[1], EndTime: m[2],
-			Booked: booked, Total: total, Remain: total - booked,
-		})
 	}
 	return available, len(matches), nil
 }
 
-func (a *App) querySlots(cookie string, task Task, workDate, workType string) ([]AvailableSlot, int, error) {
+func (a *App) querySlots(cookie string, candidate ScheduleCandidate) ([]AvailableSlot, int, error) {
 	form := url.Values{}
 	form.Set("t", "0")
 	form.Set("methodType", "0")
-	form.Set("hospName", task.HospName)
-	form.Set("doctorName", task.DoctorName)
-	form.Set("departName", task.DepartName)
-	form.Set("workType", workType)
-	form.Set("workDate", workDate)
-	form.Set("clinicFee", task.ClinicFee)
-	form.Set("registerFee", task.RegisterFee)
-	form.Set("expertFee", task.ExpertFee)
-	form.Set("remark", "")
+	form.Set("hospName", candidate.HospName)
+	form.Set("doctorName", candidate.DoctorName)
+	form.Set("departName", candidate.DepartName)
+	form.Set("workType", candidate.WorkType)
+	form.Set("workDate", candidate.WorkDate)
+	form.Set("clinicFee", candidate.ClinicFee)
+	form.Set("registerFee", candidate.RegisterFee)
+	form.Set("expertFee", candidate.ExpertFee)
+	form.Set("remark", candidate.Remark)
 
 	a.mu.RLock()
 	endpoint := a.cfg.Endpoint
@@ -515,14 +758,14 @@ func (a *App) querySlots(cookie string, task Task, workDate, workType string) ([
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept", "text/html, */*; q=0.01")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	target, _ := url.Parse(endpoint)
 	origin := target.Scheme + "://" + target.Host
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", origin+"/hrs/step03.action")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36")
 	req.Header.Set("Cookie", cookie)
 
 	resp, err := a.client.Do(req)
@@ -535,41 +778,64 @@ func (a *App) querySlots(cookie string, task Task, workDate, workType string) ([
 		return nil, 0, err
 	}
 	if len(bodyBytes) > maxResponseSize {
-		return nil, 0, errors.New("响应超过 2 MiB，拒绝解析")
+		return nil, 0, errors.New("号源明细响应超过 2 MiB，拒绝解析")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("接口返回 HTTP %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("号源明细返回 HTTP %d", resp.StatusCode)
 	}
-	return parseSlots(string(bodyBytes), task, workDate, workType)
+	return parseSlots(string(bodyBytes), candidate)
 }
 
 func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[string]AvailableSlot, int, error) {
 	current := make(map[string]AvailableSlot)
-	totalCount := 0
-	requests := 0
+	requestCount := 0
+	now := time.Now().In(chinaLocation())
+	startDate := now.Truncate(24 * time.Hour)
+	endDate := startDate.AddDate(0, 0, daysAhead)
+
 	for _, task := range tasks {
-		dates, err := getDates(task, daysAhead)
-		if err != nil {
-			return nil, 0, err
+		weekCount := (daysAhead + 6) / 7
+		if weekCount < 1 {
+			weekCount = 1
 		}
-		for _, date := range dates {
-			for _, workType := range task.WorkTypes {
-				slots, count, err := a.querySlots(cookie, task, date, workType)
+		for weekOffset := 0; weekOffset < weekCount; weekOffset++ {
+			weekth := 1 + weekOffset
+			for pageNum := 1; pageNum <= 100; pageNum++ {
+				candidates, totalPages, err := a.querySchedulePage(cookie, task, weekth, pageNum)
 				if err != nil {
-					return nil, totalCount, fmt.Errorf("%s / %s / %s: %w", task.DoctorName, date, workType, err)
+					return nil, requestCount, fmt.Errorf("%s / weekth=%d / page=%d: %w", task.DoctorName, weekth, pageNum, err)
 				}
-				totalCount += count
-				for _, slot := range slots {
-					current[slot.Key] = slot
+				requestCount++
+				for _, candidate := range candidates {
+					d, _ := time.ParseInLocation("2006/01/02", candidate.WorkDate, chinaLocation())
+					if d.Before(startDate) || d.After(endDate) {
+						continue
+					}
+					slots, _, err := a.querySlots(cookie, candidate)
+					if err != nil {
+						return nil, requestCount, fmt.Errorf("%s / %s / %s: %w", candidate.DoctorName, candidate.WorkDate, candidate.WorkType, err)
+					}
+					requestCount++
+					for _, slot := range slots {
+						current[slot.Key] = slot
+					}
+					if gapMs > 0 {
+						time.Sleep(time.Duration(gapMs) * time.Millisecond)
+					}
 				}
-				requests++
-				if requests > 0 && gapMs > 0 {
+				if pageNum >= totalPages {
+					break
+				}
+				if gapMs > 0 {
 					time.Sleep(time.Duration(gapMs) * time.Millisecond)
 				}
 			}
+			if gapMs > 0 {
+				time.Sleep(time.Duration(gapMs) * time.Millisecond)
+			}
 		}
 	}
-	return current, totalCount, nil
+	return current, requestCount, nil
 }
 
 func (a *App) monitor(ctx context.Context) {
@@ -632,7 +898,7 @@ func (a *App) monitor(ctx context.Context) {
 			a.lastCheckAt = time.Now()
 			a.lastSummary = err.Error()
 			a.mu.Unlock()
-			a.addLog("巡检失败（本轮 %d 个时段请求已完成），本轮不用于判断有号/无号：%v", scanned, err)
+			a.addLog("巡检失败（本轮已完成 %d 次接口请求），本轮不用于判断有号/无号：%v", scanned, err)
 			if consecutiveErrors >= 3 && !netAlertSent {
 				a.notify(smtpCfg, barkURL, "【苏州12320】监控连续异常", "连续 3 轮巡检未能完整完成，已停止更新号源判断，避免把网络/页面异常误报为无号。\n最近错误："+err.Error())
 				netAlertSent = true
@@ -651,7 +917,7 @@ func (a *App) monitor(ctx context.Context) {
 				known[key] = true
 			}
 			baselineSet = true
-			summary := fmt.Sprintf("已检查 %d 个排班片段，当前可预约 %d 个时段", scanned, len(current))
+			summary := fmt.Sprintf("已完成 %d 次接口请求，当前可预约 %d 个时段", scanned, len(current))
 			a.mu.Lock()
 			a.status = "运行中"
 			a.lastCheckAt = time.Now()
