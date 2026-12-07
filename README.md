@@ -18,7 +18,7 @@ Go 编写的 12320 排班查询和邮件提醒工具。正常使用不需要编�
 在 N1 (aarch64 / ARM64) 上以 root 执行：
 
 ```sh
-curl -fsSL https://github.com/xiaobei206/baya/releases/latest/download/install-n1.sh | sh
+curl -fsSL https://github.com/xiaobei206/baya/releases/latest/download/install-n1.sh | sudo sh
 ```
 
 脚本会自动检测 ARM64、下载最新 Go 二进制、准备配置目录和开机守护。系统已有 Supervisor 时使用 Supervisor；iStoreOS/OpenWrt 使用 procd；普通 Linux 使用 systemd。重复执行脚本可升级程序，原有配置不会覆盖。
