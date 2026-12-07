@@ -722,9 +722,12 @@ func parseSlots(body string, candidate ScheduleCandidate) ([]AvailableSlot, int,
 	for _, m := range matches {
 		totalNum, err1 := strconv.Atoi(m[3])
 		num, err2 := strconv.Atoi(m[4])
-		if err1 != nil || err2 != nil || totalNum <= 0 || num < 0 || num > totalNum {
-			return nil, 0, fmt.Errorf("排班人数数据异常：totalNum=%q num=%q；按页面 upMessage(totalNum,num) 规则拒绝猜测", m[3], m[4])
+		if err1 != nil || err2 != nil || totalNum < 0 || num < 0 {
+			return nil, 0, fmt.Errorf("排班人数数据异常：totalNum=%q num=%q", m[3], m[4])
 		}
+		// Follow the page's own upMessage(startTime,endTime,totalNum,num):
+		// num >= totalNum is red/full, including on-site overbooking (e.g. 5/3).
+		// Never clamp or reinterpret an over-capacity count as available.
 		if num < totalNum {
 			key := strings.Join([]string{candidate.HospName, candidate.DepartName, candidate.DoctorName, candidate.WorkDate, candidate.WorkType, m[1], m[2]}, "|")
 			available = append(available, AvailableSlot{
