@@ -3,6 +3,7 @@ set -eu
 
 REPO="xiaobei206/baya"
 ASSET_URL="https://github.com/${REPO}/releases/latest/download/baya-linux-arm64"
+SUM_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
 INSTALL_BIN="/usr/local/bin/baya"
 APP_DIR="/opt/baya"
 CONFIG_DIR="/etc/baya"
@@ -26,21 +27,39 @@ command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "系�
 mkdir -p "$APP_DIR" "$CONFIG_DIR" "$LOG_DIR"
 
 TMP_BIN="${INSTALL_BIN}.new"
-rm -f "$TMP_BIN"
+TMP_SUM="/tmp/baya-SHA256SUMS.txt"
+rm -f "$TMP_BIN" "$TMP_SUM"
 say "下载最新 Linux ARM64 程序..."
 if command -v curl >/dev/null 2>&1; then
   curl -fL --retry 3 --connect-timeout 15 "$ASSET_URL" -o "$TMP_BIN" || {
     rm -f "$TMP_BIN"
     die "下载失败。请先确认 GitHub Actions 已完成首次发布。"
   }
+  curl -fL --retry 3 --connect-timeout 15 "$SUM_URL" -o "$TMP_SUM" || {
+    rm -f "$TMP_BIN" "$TMP_SUM"
+    die "校验文件下载失败，拒绝安装未校验的程序。"
+  }
 else
   wget -O "$TMP_BIN" "$ASSET_URL" || {
     rm -f "$TMP_BIN"
     die "下载失败。请先确认 GitHub Actions 已完成首次发布。"
   }
+  wget -O "$TMP_SUM" "$SUM_URL" || {
+    rm -f "$TMP_BIN" "$TMP_SUM"
+    die "校验文件下载失败，拒绝安装未校验的程序。"
+  }
 fi
 
 [ -s "$TMP_BIN" ] || die "下载文件为空"
+if command -v sha256sum >/dev/null 2>&1; then
+  EXPECTED="$(awk '$2 == "baya-linux-arm64" {print $1}' "$TMP_SUM")"
+  ACTUAL="$(sha256sum "$TMP_BIN" | awk '{print $1}')"
+  [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "SHA256 校验失败，拒绝安装。"
+  say "SHA256 校验通过"
+else
+  say "系统无 sha256sum，跳过本地校验"
+fi
+rm -f "$TMP_SUM"
 chmod 0755 "$TMP_BIN"
 mv -f "$TMP_BIN" "$INSTALL_BIN"
 
@@ -63,7 +82,7 @@ say "配置文件：$CONFIG_FILE"
 
 # Use an existing Supervisor when present; otherwise use the native service
 # manager of the distro (procd on iStoreOS/OpenWrt, systemd on general Linux).
-if command -v supervisord >/dev/null 2>&1 || command -v supervisorctl >/dev/null 2>&1; then
+if command -v supervisord >/dev/null 2>&1 && command -v supervisorctl >/dev/null 2>&1; then
   SUP_DIR=""
   for d in /etc/supervisor/conf.d /etc/supervisord.d; do
     if [ -d "$d" ]; then SUP_DIR="$d"; break; fi
