@@ -239,3 +239,11 @@ func TestLoopbackOriginAliasesAndPort(t *testing.T) {
 		t.Fatal("different port must be rejected")
 	}
 }
+
+func TestApplyDefaultsMigratesPreviousDefaultPort(t *testing.T) {
+	cfg := Config{WebAddr: "127.0.0.1:8080"}
+	applyDefaults(&cfg)
+	if cfg.WebAddr != "127.0.0.1:12320" {
+		t.Fatalf("old default port should migrate to 12320, got %q", cfg.WebAddr)
+	}
+}
