@@ -1,0 +1,31 @@
+{
+  "web_addr": "127.0.0.1:8080",
+  "endpoint": "http://www.jssz12320.cn/hrs/register_loadTimeList",
+  "allow_insecure_http": false,
+  "cookie": "",
+  "interval_min_sec": 300,
+  "interval_max_sec": 420,
+  "request_gap_ms": 1200,
+  "days_ahead": 14,
+  "tasks": [
+    {
+      "hosp_name": "请填写医院名称",
+      "depart_name": "请填写科室名称",
+      "doctor_name": "请填写医生姓名",
+      "clinic_fee": "0.0",
+      "register_fee": "0.0",
+      "expert_fee": "0.0",
+      "work_types": ["上午", "下午"],
+      "dates": []
+    }
+  ],
+  "smtp": {
+    "enabled": false,
+    "host": "smtp.qq.com",
+    "port": 465,
+    "username": "你的QQ号@qq.com",
+    "auth_code": "",
+    "to": ["接收提醒的邮箱@qq.com"]
+  },
+  "bark_url": ""
+}
