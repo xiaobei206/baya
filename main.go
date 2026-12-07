@@ -469,6 +469,11 @@ func parseSlots(body string, task Task, workDate, workType string) ([]AvailableS
 		return nil, 0, errUnexpectedBody
 	}
 	matches := upMsgRE.FindAllStringSubmatch(body, -1)
+	if len(matches) == 0 {
+		// Until a real empty-schedule response is documented, zero matches is
+		// ambiguous: it may be an empty day or a changed response format.
+		return nil, 0, errUnexpectedBody
+	}
 	available := make([]AvailableSlot, 0, len(matches))
 	for _, m := range matches {
 		total, err1 := strconv.Atoi(m[3])
