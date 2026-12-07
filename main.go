@@ -158,6 +158,10 @@ func loadConfig(path string) (Config, error) {
 }
 
 func applyDefaults(cfg *Config) {
+	// Migrate the previous default panel port without overriding custom binds.
+	if cfg.WebAddr == "127.0.0.1:8080" {
+		cfg.WebAddr = defaultWebAddr
+	}
 	if cfg.WebAddr == "" {
 		cfg.WebAddr = defaultWebAddr
 	}
@@ -1127,7 +1131,7 @@ func (a *App) startWeb() error {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
-		if !allowLocalPost(w, r) {
+		if !allowPanelPost(w, r, a.cfg.AllowLAN) {
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -1138,7 +1142,7 @@ func (a *App) startWeb() error {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("/pause", func(w http.ResponseWriter, r *http.Request) {
-		if !allowLocalPost(w, r) {
+		if !allowPanelPost(w, r, a.cfg.AllowLAN) {
 			return
 		}
 		if r.Method != http.MethodPost {
