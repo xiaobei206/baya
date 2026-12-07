@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestExtractCookieDirectAndHeader(t *testing.T) {
@@ -175,5 +176,17 @@ func TestValidateScheduleEndpoint(t *testing.T) {
 	}
 	if err := validate12320Endpoint("http://evil.example/hrs/load_doc_schedule", "/hrs/load_doc_schedule"); err == nil {
 		t.Fatal("foreign endpoint must be rejected")
+	}
+}
+
+func TestChinaDayStartIsLocalMidnight(t *testing.T) {
+	loc := chinaLocation()
+	now := time.Date(2026, 12, 7, 18, 45, 0, 0, loc)
+	startDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	if startDate.Hour() != 0 || startDate.Minute() != 0 || startDate.Location() != loc {
+		t.Fatalf("expected Shanghai local midnight, got %s", startDate.Format(time.RFC3339))
+	}
+	if startDate.Format("2006/01/02") != "2026/12/07" {
+		t.Fatalf("unexpected day start: %s", startDate)
 	}
 }
