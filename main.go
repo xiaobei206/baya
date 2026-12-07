@@ -453,26 +453,6 @@ func validCookieHeader(s string) bool {
 	return valid > 0
 }
 
-func getDates(task Task, daysAhead int) ([]string, error) {
-	if len(task.Dates) > 0 {
-		out := make([]string, 0, len(task.Dates))
-		for _, d := range task.Dates {
-			parsed, err := time.ParseInLocation("2006/01/02", d, chinaLocation())
-			if err != nil {
-				return nil, fmt.Errorf("日期 %q 格式错误，应为 YYYY/MM/DD", d)
-			}
-			out = append(out, parsed.Format("2006/01/02"))
-		}
-		return out, nil
-	}
-	now := time.Now().In(chinaLocation())
-	dates := make([]string, 0, daysAhead+1)
-	for i := 0; i <= daysAhead; i++ {
-		dates = append(dates, now.AddDate(0, 0, i).Format("2006/01/02"))
-	}
-	return dates, nil
-}
-
 func chinaLocation() *time.Location {
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err == nil {
