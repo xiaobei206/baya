@@ -881,8 +881,7 @@ func plannedWait(cfg Config, now time.Time) time.Duration {
 			return wait
 		}
 		if cfg.QuietMode == "hourly" && cfg.QuietIntervalSec >= 180 {
-			quietWait := time.Duration(cfg.QuietIntervalSec) * time.Second
-			if quietWait < wait { wait = quietWait }
+			wait = time.Duration(cfg.QuietIntervalSec) * time.Second
 		}
 	}
 	if hasBoundary {
@@ -928,6 +927,15 @@ func (a *App) monitor(ctx context.Context) {
 	consecutiveErrors := 0
 	netAlertSent := false
 	for {
+		if !baselineSet {
+			a.mu.RLock()
+			initialSlots := append([]AvailableSlot(nil), a.lastSlots...)
+			a.mu.RUnlock()
+			if len(initialSlots) > 0 {
+				for _, slot := range initialSlots { if slot.Available { known[slot.Key] = true } }
+				baselineSet = true
+			}
+		}
 		a.mu.RLock()
 		paused := a.paused
 		cookie := a.cfg.Cookie
@@ -1189,6 +1197,9 @@ func (a *App) replaceConfig(update func(*Config) error) error {
 }
 
 func (a *App) updateTask(task Task) error {
+	a.mu.RLock()
+	manuallyPaused := a.paused && a.status == "已手动暂停"
+	a.mu.RUnlock()
 	err := a.replaceConfig(func(cfg *Config) error {
 		if strings.TrimSpace(task.HospName) == "" || strings.TrimSpace(task.DepartName) == "" || strings.TrimSpace(task.DoctorName) == "" {
 			return errors.New("医院、科室、医生都要填写")
@@ -1198,8 +1209,10 @@ func (a *App) updateTask(task Task) error {
 	})
 	if err == nil {
 		a.mu.Lock()
-		a.paused = strings.TrimSpace(a.cfg.Cookie) == ""
-		if a.paused { a.status = "等待导入登录 Cookie" } else { a.status = "监控任务已保存" }
+		if !manuallyPaused {
+			a.paused = strings.TrimSpace(a.cfg.Cookie) == ""
+			if a.paused { a.status = "等待导入登录 Cookie" } else { a.status = "监控任务已保存" }
+		}
 		a.mu.Unlock()
 	}
 	return err
@@ -1296,6 +1309,7 @@ func (a *App) runManualCheck(values url.Values) string {
 		}
 		a.setUIMessage(message)
 		a.addLog("%s", message)
+		a.wake()
 		return message
 	}
 
@@ -1307,6 +1321,7 @@ func (a *App) runManualCheck(values url.Values) string {
 	a.status, a.uiMessage = "手动巡检完成", summary
 	a.mu.Unlock()
 	a.addLog("%s", summary)
+	a.wake()
 
 	subject := fmt.Sprintf("[12320手动巡检]%s %s %s", cfg.Tasks[0].HospName, cfg.Tasks[0].DepartName, time.Now().In(chinaLocation()).Format("2006/01/02"))
 	if available > 0 {
