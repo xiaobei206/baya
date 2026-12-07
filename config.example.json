@@ -1,6 +1,7 @@
 {
   "web_addr": "127.0.0.1:8080",
   "endpoint": "http://www.jssz12320.cn/hrs/register_loadTimeList",
+  "schedule_endpoint": "http://www.jssz12320.cn/hrs/load_doc_schedule",
   "allow_insecure_http": false,
   "cookie": "",
   "interval_min_sec": 300,
@@ -12,6 +13,8 @@
       "hosp_name": "请填写医院名称",
       "depart_name": "请填写科室名称",
       "doctor_name": "请填写医生姓名",
+      "reg_type": 2,
+      "schedule_dept_query": "",
       "clinic_fee": "0.0",
       "register_fee": "0.0",
       "expert_fee": "0.0",
