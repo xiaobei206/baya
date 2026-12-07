@@ -1,0 +1,947 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/mail"
+	"net/smtp"
+	"net/url"
+	"os"
+	"os/signal"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultWebAddr  = "127.0.0.1:8080"
+	defaultEndpoint = "http://www.jssz12320.cn/hrs/register_loadTimeList"
+	appointmentURL  = "http://www.jssz12320.cn/hrs/step01"
+	maxResponseSize = 2 << 20
+)
+
+var (
+	errSessionExpired = errors.New("会话已失效：服务端要求重新登录")
+	errUnexpectedBody = errors.New("响应结构无法识别；本轮结果作废，不按无号处理")
+	upMsgRE           = regexp.MustCompile(`(?i)upMsg\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?\s*\)`)
+	curlHeaderRE      = regexp.MustCompile(`(?is)(?:-H|--header)\s+(?:"([^"]*)"|'([^']*)'|([^\s]+))`)
+	curlCookieRE      = regexp.MustCompile(`(?is)(?:-b|--cookie)\s+(?:"([^"]*)"|'([^']*)'|([^\s]+))`)
+)
+
+type Config struct {
+	WebAddr           string     `json:"web_addr"`
+	Endpoint          string     `json:"endpoint"`
+	AllowInsecureHTTP bool       `json:"allow_insecure_http"`
+	Cookie            string     `json:"cookie"`
+	CookieUpdated     string     `json:"cookie_updated_at,omitempty"`
+	IntervalMinSec    int        `json:"interval_min_sec"`
+	IntervalMaxSec    int        `json:"interval_max_sec"`
+	RequestGapMs      int        `json:"request_gap_ms"`
+	DaysAhead         int        `json:"days_ahead"`
+	Tasks             []Task     `json:"tasks"`
+	SMTP              SMTPConfig `json:"smtp"`
+	BarkURL           string     `json:"bark_url"`
+}
+
+type Task struct {
+	HospName    string   `json:"hosp_name"`
+	DepartName  string   `json:"depart_name"`
+	DoctorName  string   `json:"doctor_name"`
+	ClinicFee   string   `json:"clinic_fee"`
+	RegisterFee string   `json:"register_fee"`
+	ExpertFee   string   `json:"expert_fee"`
+	WorkTypes   []string `json:"work_types"`
+	Dates       []string `json:"dates"`
+}
+
+type SMTPConfig struct {
+	Enabled  bool     `json:"enabled"`
+	Host     string   `json:"host"`
+	Port     int      `json:"port"`
+	Username string   `json:"username"`
+	AuthCode string   `json:"auth_code"`
+	To       []string `json:"to"`
+}
+
+type AvailableSlot struct {
+	Key        string
+	HospName   string
+	DepartName string
+	DoctorName string
+	WorkDate   string
+	WorkType   string
+	StartTime  string
+	EndTime    string
+	Booked     int
+	Total      int
+	Remain     int
+}
+
+type Snapshot struct {
+	Paused      bool
+	Status      string
+	CookieTime  string
+	CookieAge   string
+	LastCheck   string
+	LastSummary string
+	Logs        []string
+	Tasks       []string
+	CookieSet   bool
+}
+
+type App struct {
+	configMu        sync.Mutex
+	mu              sync.RWMutex
+	cfgPath         string
+	cfg             Config
+	paused          bool
+	status          string
+	cookieUpdatedAt time.Time
+	lastCheckAt     time.Time
+	lastSummary     string
+	logs            []string
+	wakeCh          chan struct{}
+	client          *http.Client
+}
+
+func defaultConfig() Config {
+	return Config{
+		WebAddr:        defaultWebAddr,
+		Endpoint:       defaultEndpoint,
+		IntervalMinSec: 300,
+		IntervalMaxSec: 420,
+		RequestGapMs:   1200,
+		DaysAhead:      14,
+		Tasks:          []Task{},
+		SMTP:           SMTPConfig{Host: "smtp.qq.com", Port: 465},
+	}
+}
+
+func loadConfig(path string) (Config, error) {
+	cfg := defaultConfig()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := saveConfig(path, cfg); err != nil {
+			return Config{}, fmt.Errorf("创建默认配置失败: %w", err)
+		}
+		return cfg, nil
+	}
+	if err != nil {
+		return Config{}, err
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("解析配置失败: %w", err)
+	}
+	applyDefaults(&cfg)
+	if err := validateConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func applyDefaults(cfg *Config) {
+	if cfg.WebAddr == "" {
+		cfg.WebAddr = defaultWebAddr
+	}
+	if cfg.Endpoint == "" {
+		cfg.Endpoint = defaultEndpoint
+	}
+	if cfg.IntervalMinSec < 180 {
+		cfg.IntervalMinSec = 300
+	}
+	if cfg.IntervalMaxSec < cfg.IntervalMinSec {
+		cfg.IntervalMaxSec = cfg.IntervalMinSec + 120
+	}
+	if cfg.RequestGapMs < 1000 {
+		cfg.RequestGapMs = 1200
+	}
+	if cfg.DaysAhead < 1 {
+		cfg.DaysAhead = 14
+	}
+	if cfg.DaysAhead > 60 {
+		cfg.DaysAhead = 60
+	}
+	if cfg.SMTP.Host == "" {
+		cfg.SMTP.Host = "smtp.qq.com"
+	}
+	if cfg.SMTP.Port == 0 {
+		cfg.SMTP.Port = 465
+	}
+}
+
+func validateConfig(cfg Config) error {
+	if !isLoopbackListenAddr(cfg.WebAddr) {
+		return fmt.Errorf("web_addr 必须绑定本机回环地址（例如 %s），禁止直接暴露到局域网", defaultWebAddr)
+	}
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u.Hostname() != "www.jssz12320.cn" || u.Path != "/hrs/register_loadTimeList" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("endpoint 仅允许 www.jssz12320.cn/hrs/register_loadTimeList，避免把 Cookie 发往其他地址")
+	}
+	if u.Port() != "" && !((u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443")) {
+		return errors.New("endpoint 不允许自定义端口")
+	}
+	if u.Scheme == "http" && !cfg.AllowInsecureHTTP && (cfg.Cookie != "" || len(cfg.Tasks) > 0) {
+		return errors.New("当前接口是 HTTP，Cookie 会明文传输；确认网站没有 HTTPS 接口并接受风险后，在 config.json 中显式设置 allow_insecure_http=true")
+	}
+	if cfg.IntervalMinSec < 180 || cfg.IntervalMaxSec < cfg.IntervalMinSec || cfg.RequestGapMs < 1000 {
+		return errors.New("轮询间隔至少 180 秒，请求间隔至少 1000 毫秒")
+	}
+	if cfg.DaysAhead < 1 || cfg.DaysAhead > 60 {
+		return errors.New("days_ahead 必须在 1 到 60 之间")
+	}
+	for i, task := range cfg.Tasks {
+		if strings.TrimSpace(task.HospName) == "" || strings.TrimSpace(task.DepartName) == "" || strings.TrimSpace(task.DoctorName) == "" {
+			return fmt.Errorf("tasks[%d] 缺少医院、科室或医生名称", i)
+		}
+		if len(task.WorkTypes) == 0 {
+			return fmt.Errorf("tasks[%d] 至少配置一个 work_types（上午/下午）", i)
+		}
+	}
+	return nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func saveConfig(path string, cfg Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func newApp(path string, cfg Config) *App {
+	app := &App{
+		cfgPath: path,
+		cfg:     cfg,
+		wakeCh:  make(chan struct{}, 1),
+		client: &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				// Do not forward a Cookie header to a redirected URL.
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+	if cfg.CookieUpdated != "" {
+		app.cookieUpdatedAt, _ = time.Parse(time.RFC3339, cfg.CookieUpdated)
+	}
+	if strings.TrimSpace(cfg.Cookie) == "" {
+		app.paused = true
+		app.status = "等待导入登录 Cookie"
+	} else if len(cfg.Tasks) == 0 {
+		app.paused = true
+		app.status = "尚未配置监控任务"
+	} else {
+		app.status = "已加载配置，等待首次巡检"
+	}
+	return app
+}
+
+func (a *App) addLog(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	// Never pass Cookie/cURL contents to this method.
+	log.Println(msg)
+	line := time.Now().Format("01-02 15:04:05") + " " + msg
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.logs = append(a.logs, line)
+	if len(a.logs) > 60 {
+		a.logs = append([]string(nil), a.logs[len(a.logs)-60:]...)
+	}
+}
+
+func (a *App) wake() {
+	select {
+	case a.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) snapshot() Snapshot {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	s := Snapshot{
+		Paused:      a.paused,
+		Status:      a.status,
+		LastSummary: a.lastSummary,
+		Logs:        append([]string(nil), a.logs...),
+		CookieSet:   strings.TrimSpace(a.cfg.Cookie) != "",
+	}
+	if !a.cookieUpdatedAt.IsZero() {
+		s.CookieTime = a.cookieUpdatedAt.Format("2006-01-02 15:04:05")
+		s.CookieAge = time.Since(a.cookieUpdatedAt).Truncate(time.Second).String()
+	} else {
+		s.CookieTime = "未知/旧配置"
+		s.CookieAge = "未知"
+	}
+	if !a.lastCheckAt.IsZero() {
+		s.LastCheck = a.lastCheckAt.Format("2006-01-02 15:04:05")
+	} else {
+		s.LastCheck = "尚未巡检"
+	}
+	for _, task := range a.cfg.Tasks {
+		s.Tasks = append(s.Tasks, task.HospName+" / "+task.DoctorName)
+	}
+	return s
+}
+
+func (a *App) updateCookie(raw string) error {
+	cookie, err := extractCookie(raw)
+	if err != nil {
+		return err
+	}
+	a.configMu.Lock()
+	defer a.configMu.Unlock()
+	a.mu.RLock()
+	cfgCopy := a.cfg
+	a.mu.RUnlock()
+	newTime := time.Now()
+	cfgCopy.Cookie = cookie
+	cfgCopy.CookieUpdated = newTime.Format(time.RFC3339)
+	if err := validateConfig(cfgCopy); err != nil {
+		return err
+	}
+	if err := saveConfig(a.cfgPath, cfgCopy); err != nil {
+		return fmt.Errorf("保存本地配置失败，监控未恢复: %w", err)
+	}
+
+	a.mu.Lock()
+	a.cfg = cfgCopy
+	a.cookieUpdatedAt = newTime
+	a.paused = len(a.cfg.Tasks) == 0
+	if a.paused {
+		a.status = "Cookie 已保存；请先配置 tasks"
+	} else {
+		a.status = "Cookie 已更新，等待验证巡检"
+	}
+	a.mu.Unlock()
+	a.addLog("登录 Cookie 已更新（仅记录长度 %d 字节，不记录凭证内容）", len(cookie))
+	a.wake()
+	return nil
+}
+
+
+// extractCookie accepts a Cookie header/value or a Chrome "Copy as cURL" command.
+// It preserves the original header value, including duplicate cookie names.
+func extractCookie(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("内容为空")
+	}
+	if len(s) > 64*1024 {
+		return "", errors.New("输入超过 64 KiB，拒绝处理")
+	}
+	if strings.HasPrefix(strings.ToLower(s), "cookie:") {
+		candidate := strings.TrimSpace(s[len("cookie:"):])
+		if validCookieHeader(candidate) {
+			return candidate, nil
+		}
+		return "", errors.New("Cookie 格式无效")
+	}
+	if !strings.Contains(strings.ToLower(s), "curl ") && !strings.HasPrefix(strings.ToLower(s), "curl\n") && validCookieHeader(s) {
+		return strings.Trim(s, "\"' "), nil
+	}
+
+	// Chrome on Windows may use caret-escaped quotes and line continuations.
+	s = strings.ReplaceAll(s, "^\r\n", " ")
+	s = strings.ReplaceAll(s, "^\n", " ")
+	s = strings.ReplaceAll(s, "\\\r\n", " ")
+	s = strings.ReplaceAll(s, "\\\n", " ")
+	s = strings.ReplaceAll(s, "^\"", "\"")
+	s = strings.ReplaceAll(s, "^%", "%")
+	s = strings.ReplaceAll(s, "^&", "&")
+
+	for _, re := range []*regexp.Regexp{curlHeaderRE, curlCookieRE} {
+		matches := re.FindAllStringSubmatch(s, -1)
+		for _, m := range matches {
+			value := firstNonEmpty(m[1], m[2], m[3])
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "cookie:") {
+				value = strings.TrimSpace(value[strings.Index(value, ":")+1:])
+			}
+			if validCookieHeader(value) {
+				return value, nil
+			}
+		}
+	}
+	return "", errors.New("未找到有效 Cookie；请粘贴 Cookie 请求头，或 Chrome 的 Copy as cURL（bash/cmd）")
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func validCookieHeader(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+		return false
+	}
+	parts := strings.Split(s, ";")
+	valid := 0
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		idx := strings.IndexByte(part, '=')
+		if idx <= 0 {
+			return false
+		}
+		name := strings.TrimSpace(part[:idx])
+		if name == "" || strings.ContainsAny(name, " \t\"()<>@,;:\\[]?={}") {
+			return false
+		}
+		valid++
+	}
+	return valid > 0
+}
+
+func getDates(task Task, daysAhead int) ([]string, error) {
+	if len(task.Dates) > 0 {
+		out := make([]string, 0, len(task.Dates))
+		for _, d := range task.Dates {
+			parsed, err := time.ParseInLocation("2006/01/02", d, chinaLocation())
+			if err != nil {
+				return nil, fmt.Errorf("日期 %q 格式错误，应为 YYYY/MM/DD", d)
+			}
+			out = append(out, parsed.Format("2006/01/02"))
+		}
+		return out, nil
+	}
+	now := time.Now().In(chinaLocation())
+	dates := make([]string, 0, daysAhead+1)
+	for i := 0; i <= daysAhead; i++ {
+		dates = append(dates, now.AddDate(0, 0, i).Format("2006/01/02"))
+	}
+	return dates, nil
+}
+
+func chinaLocation() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err == nil {
+		return loc
+	}
+	return time.FixedZone("Asia/Shanghai", 8*60*60)
+}
+
+func parseSlots(body string, task Task, workDate, workType string) ([]AvailableSlot, int, error) {
+	if strings.Contains(body, "请重新登录") || strings.Contains(body, "无效操作") {
+		return nil, 0, errSessionExpired
+	}
+	if !strings.Contains(body, "tc_box") {
+		return nil, 0, errUnexpectedBody
+	}
+	matches := upMsgRE.FindAllStringSubmatch(body, -1)
+	available := make([]AvailableSlot, 0, len(matches))
+	for _, m := range matches {
+		total, err1 := strconv.Atoi(m[3])
+		booked, err2 := strconv.Atoi(m[4])
+		if err1 != nil || err2 != nil || total < 0 || booked < 0 || booked > total {
+			return nil, 0, fmt.Errorf("排班人数数据异常: total=%q booked=%q", m[3], m[4])
+		}
+		if booked >= total {
+			continue
+		}
+		key := strings.Join([]string{task.HospName, task.DepartName, task.DoctorName, workDate, workType, m[1], m[2]}, "|")
+		available = append(available, AvailableSlot{
+			Key: key, HospName: task.HospName, DepartName: task.DepartName, DoctorName: task.DoctorName,
+			WorkDate: workDate, WorkType: workType, StartTime: m[1], EndTime: m[2],
+			Booked: booked, Total: total, Remain: total - booked,
+		})
+	}
+	return available, len(matches), nil
+}
+
+func (a *App) querySlots(cookie string, task Task, workDate, workType string) ([]AvailableSlot, int, error) {
+	form := url.Values{}
+	form.Set("t", "0")
+	form.Set("methodType", "0")
+	form.Set("hospName", task.HospName)
+	form.Set("doctorName", task.DoctorName)
+	form.Set("departName", task.DepartName)
+	form.Set("workType", workType)
+	form.Set("workDate", workDate)
+	form.Set("clinicFee", task.ClinicFee)
+	form.Set("registerFee", task.RegisterFee)
+	form.Set("expertFee", task.ExpertFee)
+	form.Set("remark", "")
+
+	a.mu.RLock()
+	endpoint := a.cfg.Endpoint
+	a.mu.RUnlock()
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	target, _ := url.Parse(endpoint)
+	origin := target.Scheme + "://" + target.Host
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Referer", origin+"/hrs/step03.action")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("Cookie", cookie)
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(bodyBytes) > maxResponseSize {
+		return nil, 0, errors.New("响应超过 2 MiB，拒绝解析")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("接口返回 HTTP %d", resp.StatusCode)
+	}
+	return parseSlots(string(bodyBytes), task, workDate, workType)
+}
+
+func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[string]AvailableSlot, int, error) {
+	current := make(map[string]AvailableSlot)
+	totalCount := 0
+	requests := 0
+	for _, task := range tasks {
+		dates, err := getDates(task, daysAhead)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, date := range dates {
+			for _, workType := range task.WorkTypes {
+				slots, count, err := a.querySlots(cookie, task, date, workType)
+				if err != nil {
+					return nil, totalCount, fmt.Errorf("%s / %s / %s: %w", task.DoctorName, date, workType, err)
+				}
+				totalCount += count
+				for _, slot := range slots {
+					current[slot.Key] = slot
+				}
+				requests++
+				if requests > 0 && gapMs > 0 {
+					time.Sleep(time.Duration(gapMs) * time.Millisecond)
+				}
+			}
+		}
+	}
+	return current, totalCount, nil
+}
+
+func (a *App) monitor(ctx context.Context) {
+	known := make(map[string]bool)
+	baselineSet := false
+	consecutiveErrors := 0
+	netAlertSent := false
+	for {
+		a.mu.RLock()
+		paused := a.paused
+		cookie := a.cfg.Cookie
+		tasks := append([]Task(nil), a.cfg.Tasks...)
+		daysAhead, gap := a.cfg.DaysAhead, a.cfg.RequestGapMs
+		minSec, maxSec := a.cfg.IntervalMinSec, a.cfg.IntervalMaxSec
+		cookieTime := a.cookieUpdatedAt
+		smtpCfg, barkURL := a.cfg.SMTP, a.cfg.BarkURL
+		a.mu.RUnlock()
+
+		if paused || cookie == "" || len(tasks) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.wakeCh:
+				continue
+			}
+		}
+
+		current, scanned, err := a.runRound(cookie, tasks, daysAhead, gap)
+		a.mu.RLock()
+		currentCookie := a.cfg.Cookie
+		pausedDuringRound := a.paused
+		a.mu.RUnlock()
+		if currentCookie != cookie {
+			a.addLog("巡检期间 Cookie 已更新，丢弃旧会话结果并使用新 Cookie")
+			continue
+		}
+		if pausedDuringRound && !errors.Is(err, errSessionExpired) {
+			a.addLog("巡检期间收到暂停指令，本轮结果已丢弃")
+			continue
+		}
+		if errors.Is(err, errSessionExpired) {
+			lived := "未知（无法确认真实登录时间）"
+			if !cookieTime.IsZero() {
+				lived = time.Since(cookieTime).Truncate(time.Second).String() + "（从导入到失效的观察时长，并非服务端真实 Session 年龄）"
+			}
+			a.mu.Lock()
+			a.paused = true
+			a.status = "会话失效，已暂停；请重新登录并更新 Cookie"
+			a.lastCheckAt = time.Now()
+			a.lastSummary = "服务端正文命中“无效操作/请重新登录”"
+			a.mu.Unlock()
+			a.addLog("检测到会话失效，监控已暂停；Cookie 导入后观察时长：%s", lived)
+			a.notify(smtpCfg, barkURL, "【苏州12320】登录状态失效", "监控已自动暂停，未继续请求。\n观察时长："+lived+"\n请在本机重新登录 12320，然后复制任意同域请求的 Cookie/cURL，在本机面板更新。\n面板地址：http://"+defaultWebAddr)
+			continue
+		}
+		if err != nil {
+			consecutiveErrors++
+			a.mu.Lock()
+			a.status = "巡检异常；未更新号源基线"
+			a.lastCheckAt = time.Now()
+			a.lastSummary = err.Error()
+			a.mu.Unlock()
+			a.addLog("巡检失败（本轮 %d 个时段请求已完成），本轮不用于判断有号/无号：%v", scanned, err)
+			if consecutiveErrors >= 3 && !netAlertSent {
+				a.notify(smtpCfg, barkURL, "【苏州12320】监控连续异常", "连续 3 轮巡检未能完整完成，已停止更新号源判断，避免把网络/页面异常误报为无号。\n最近错误："+err.Error())
+				netAlertSent = true
+			}
+		} else {
+			consecutiveErrors = 0
+			netAlertSent = false
+			newSlots := make([]AvailableSlot, 0)
+			for key, slot := range current {
+				if !baselineSet || !known[key] {
+					newSlots = append(newSlots, slot)
+				}
+			}
+			known = make(map[string]bool, len(current))
+			for key := range current {
+				known[key] = true
+			}
+			baselineSet = true
+			summary := fmt.Sprintf("已检查 %d 个排班片段，当前可预约 %d 个时段", scanned, len(current))
+			a.mu.Lock()
+			a.status = "运行中"
+			a.lastCheckAt = time.Now()
+			a.lastSummary = summary
+			a.mu.Unlock()
+			if len(newSlots) > 0 {
+				body := formatSlots(newSlots)
+				a.addLog("发现 %d 个当前可预约时段", len(newSlots))
+				a.notify(smtpCfg, barkURL, fmt.Sprintf("【有号了】苏州12320发现 %d 个可预约时段", len(newSlots)), body)
+			} else {
+				a.addLog("巡检完成：%s；无新增号源", summary)
+			}
+		}
+
+		wait := minSec
+		if maxSec > minSec {
+			wait += rand.Intn(maxSec - minSec + 1)
+		}
+		timer := time.NewTimer(time.Duration(wait) * time.Second)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-a.wakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
+	}
+}
+
+func formatSlots(slots []AvailableSlot) string {
+	var b strings.Builder
+	b.WriteString("发现可预约时段，请尽快打开官方页面手动核对并挂号。\n\n")
+	for _, s := range slots {
+		fmt.Fprintf(&b, "医院：%s\n科室：%s\n医生：%s\n日期：%s %s\n时段：%s-%s\n余号估算：%d（已约 %d/%d）\n\n",
+			s.HospName, s.DepartName, s.DoctorName, s.WorkDate, s.WorkType, s.StartTime, s.EndTime, s.Remain, s.Booked, s.Total)
+	}
+	b.WriteString("官方预约入口：" + appointmentURL + "\n此程序只监控和提醒，不会自动提交预约。")
+	return b.String()
+}
+
+func (a *App) notify(smtpCfg SMTPConfig, barkURL, subject, body string) {
+	if smtpCfg.Enabled {
+		if err := sendEmail(smtpCfg, subject, body); err != nil {
+			a.addLog("QQ 邮箱发送失败：%v", err)
+		} else {
+			a.addLog("提醒邮件已发送：%s", subject)
+		}
+	}
+	if barkURL != "" {
+		payload, _ := json.Marshal(map[string]string{"title": subject, "body": body, "sound": "alarm"})
+		client := &http.Client{Timeout: 8 * time.Second}
+		resp, err := client.Post(barkURL, "application/json", bytes.NewReader(payload))
+		if err != nil {
+			a.addLog("Bark 推送失败：%v", err)
+			return
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+func sendEmail(cfg SMTPConfig, subject, body string) error {
+	if !cfg.Enabled || cfg.Username == "" || cfg.AuthCode == "" || len(cfg.To) == 0 {
+		return errors.New("QQ 邮箱配置不完整")
+	}
+	if strings.ContainsAny(cfg.Username+subject, "\r\n") {
+		return errors.New("邮件头包含非法换行符")
+	}
+	from, err := mail.ParseAddress(cfg.Username)
+	if err != nil {
+		return fmt.Errorf("发件邮箱地址无效: %w", err)
+	}
+	for _, recipient := range cfg.To {
+		if strings.ContainsAny(recipient, "\r\n") {
+			return errors.New("收件邮箱包含非法换行符")
+		}
+		if _, err := mail.ParseAddress(recipient); err != nil {
+			return fmt.Errorf("收件邮箱地址无效: %w", err)
+		}
+	}
+	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	encodedSubject := "=?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(subject)) + "?="
+	var msg bytes.Buffer
+	fmt.Fprintf(&msg, "From: %s\r\n", from.Address)
+	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(cfg.To, ","))
+	fmt.Fprintf(&msg, "Subject: %s\r\n", encodedSubject)
+	msg.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n")
+	msg.WriteString(body)
+	auth := smtp.PlainAuth("", cfg.Username, cfg.AuthCode, cfg.Host)
+	if cfg.Port == 465 {
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12})
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		c, err := smtp.NewClient(conn, cfg.Host)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		if err := c.Auth(auth); err != nil {
+			return err
+		}
+		if err := c.Mail(from.Address); err != nil {
+			return err
+		}
+		for _, recipient := range cfg.To {
+			to, _ := mail.ParseAddress(recipient)
+			if err := c.Rcpt(to.Address); err != nil {
+				return err
+			}
+		}
+		w, err := c.Data()
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(msg.Bytes()); err != nil {
+			return err
+		}
+		return w.Close()
+	}
+	return smtp.SendMail(addr, auth, from.Address, cfg.To, msg.Bytes())
+}
+
+const pageHTML = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store"><title>苏州12320号源雷达</title>
+<style>
+:root{font-family:system-ui,"Microsoft YaHei",sans-serif;color:#20242b;background:#f4f6f8}body{max-width:820px;margin:28px auto;padding:0 16px}
+.card{background:#fff;border:1px solid #e4e7ec;border-radius:12px;padding:18px 20px;margin:0 0 14px;box-shadow:0 2px 8px #1018280a}
+h1{font-size:22px;margin:0 0 6px}.muted{color:#667085;font-size:13px}.status{display:inline-block;padding:4px 10px;border-radius:20px;background:#eef2f6;font-size:13px;font-weight:600}.ok{background:#e6f4ea;color:#137333}.bad{background:#fce8e6;color:#b3261e}
+textarea{box-sizing:border-box;width:100%;min-height:126px;resize:vertical;padding:10px;border:1px solid #cbd2dc;border-radius:8px;font:12px ui-monospace,monospace}button{border:0;border-radius:8px;background:#175cd3;color:white;padding:9px 14px;font-size:14px;cursor:pointer;margin:8px 8px 0 0}button.secondary{background:#475467}button.danger{background:#b42318}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#101828;color:#e4e7ec;border-radius:8px;padding:12px;max-height:300px;overflow:auto;font-size:12px}.row{display:flex;gap:12px;flex-wrap:wrap}.row span{min-width:180px}.notice{background:#fffaeb;border:1px solid #fedf89;padding:10px 12px;border-radius:8px;color:#854a0e;font-size:13px;line-height:1.6}
+</style></head><body>
+<div class="card"><h1>苏州 12320 号源雷达</h1><div class="muted">本机管理面板 · 只读监控 · 人工完成最终挂号</div><p>当前状态：<span class="status {{if .Paused}}bad{{else}}ok{{end}}">{{.Status}}</span></p>
+<div class="row"><span class="muted">Cookie 更新时间：{{.CookieTime}}</span><span class="muted">导入后观察时长：{{.CookieAge}}</span><span class="muted">最近巡检：{{.LastCheck}}</span></div><p class="muted">{{.LastSummary}}</p>
+<form method="POST" action="/check"><button class="secondary" type="submit">立即巡检</button></form>
+<form method="POST" action="/pause"><button class="danger" type="submit">暂停监控</button></form>
+</div>
+<div class="card"><h2>更新登录 Cookie</h2><p class="muted">可粘贴 Cookie 请求头，也可粘贴 Chrome「Copy as cURL」整段命令。程序只提取 Cookie，不保存整段 cURL，也不会在日志中显示凭证。</p>
+<form method="POST" action="/cookie"><textarea name="raw" required autocomplete="off" spellcheck="false" placeholder="Cookie: JSESSIONID=...; 其他Cookie=...\n\n或粘贴完整 curl 命令"></textarea><br><button type="submit">保存 Cookie 并恢复监控</button></form>
+<p class="muted">本页面仅监听 127.0.0.1。不要将面板转发到公网，不要把真实 Cookie 发到聊天或提交到 GitHub。</p></div>
+<div class="card"><h2>监控任务</h2>{{if .Tasks}}<ul>{{range .Tasks}}<li>{{.}}</li>{{end}}</ul>{{else}}<p class="muted">尚未配置任务。编辑本地 config.json 的 tasks 后重启程序。</p>{{end}}</div>
+<div class="card"><h2>最近日志</h2><pre>{{.LogsText}}</pre></div>
+<div class="notice">安全提示：当前配置中的接口地址为 HTTP。HTTP 不加密传输 Cookie，只有在你确认网站没有 HTTPS 接口、且使用可信网络时才运行；不要在公共 Wi-Fi 下使用。程序不会自动提交预约，也不会尝试绕过图形/短信验证码。</div>
+</body></html>`
+
+func (a *App) startWeb() error {
+	tmpl, err := template.New("index").Parse(pageHTML)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !isLocalRequest(r) {
+			http.Error(w, "仅允许本机 GET", http.StatusForbidden)
+			return
+		}
+		setSecurityHeaders(w)
+		s := a.snapshot()
+		logs := make([]string, len(s.Logs))
+		for i := range s.Logs {
+			logs[len(s.Logs)-1-i] = s.Logs[i]
+		}
+		data := map[string]any{"Paused": s.Paused, "Status": s.Status, "CookieTime": s.CookieTime, "CookieAge": s.CookieAge,
+			"LastCheck": s.LastCheck, "LastSummary": s.LastSummary, "LogsText": strings.Join(logs, "\n"), "Tasks": s.Tasks}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = tmpl.Execute(w, data)
+	})
+	mux.HandleFunc("/cookie", func(w http.ResponseWriter, r *http.Request) {
+		if !allowLocalPost(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "表单无效或超过 64 KiB", http.StatusBadRequest)
+			return
+		}
+		if err := a.updateCookie(r.FormValue("raw")); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
+		if !allowLocalPost(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		a.wake()
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	mux.HandleFunc("/pause", func(w http.ResponseWriter, r *http.Request) {
+		if !allowLocalPost(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		a.mu.Lock()
+		a.paused = true
+		a.status = "已手动暂停"
+		a.mu.Unlock()
+		a.addLog("用户手动暂停监控")
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+	server := &http.Server{Addr: a.cfg.WebAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
+	a.addLog("本机管理面板启动：http://%s（仅回环监听）", a.cfg.WebAddr)
+	return server.ListenAndServe()
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+func isLocalRequest(r *http.Request) bool {
+	if r.Host == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
+	}
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(remoteHost)
+	return ip != nil && ip.IsLoopback()
+}
+
+func allowLocalPost(w http.ResponseWriter, r *http.Request) bool {
+	if !isLocalRequest(r) {
+		http.Error(w, "仅允许本机访问", http.StatusForbidden)
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			http.Error(w, "Origin 不匹配", http.StatusForbidden)
+			return false
+		}
+	}
+	setSecurityHeaders(w)
+	return true
+}
+
+func main() {
+	cfgPath := "config.json"
+	if len(os.Args) > 1 {
+		cfgPath = os.Args[1]
+	}
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		log.Fatalf("配置错误：%v", err)
+	}
+	app := newApp(cfgPath, cfg)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go app.monitor(ctx)
+	go func() {
+		if err := app.startWeb(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			app.addLog("管理面板启动失败：%v", err)
+			log.Printf("管理面板启动失败：%v", err)
+		}
+	}()
+	app.addLog("程序启动；如首次使用，请编辑 config.json 配置 tasks 和 QQ 邮箱")
+	<-ctx.Done()
+	app.addLog("程序收到退出信号")
+}
