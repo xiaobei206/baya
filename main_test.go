@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"strings"
 	"testing"
 	"time"
 )
@@ -67,6 +66,24 @@ func TestParseSlotsAvailabilityAndSessionExpiry(t *testing.T) {
 	_, _, err = parseSlots(`<div>请重新登录</div>`, candidate)
 	if !errors.Is(err, errSessionExpired) {
 		t.Fatalf("expected session expired, got %v", err)
+	}
+}
+
+func TestParseSlotsNormalizesJavascriptDateTimeStrings(t *testing.T) {
+	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/07", WorkType: "下午"}
+	body := `<div class="tc_box"><img onmouseover="upMessage('Thu Jan 01 13:30:00 CST 1970','Thu Jan 01 14:00:00 CST 1970','4','4')"/></div>`
+	slots, count, err := parseSlots(body, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || len(slots) != 1 {
+		t.Fatalf("unexpected result count=%d slots=%+v", count, slots)
+	}
+	if slots[0].StartTime != "13:30" || slots[0].EndTime != "14:00" {
+		t.Fatalf("expected normalized clock time 13:30-14:00, got %q-%q", slots[0].StartTime, slots[0].EndTime)
+	}
+	if strings.Contains(slots[0].StartTime, "1970") || strings.Contains(slots[0].EndTime, "CST") {
+		t.Fatalf("raw JavaScript date leaked into slot time: %+v", slots[0])
 	}
 }
 
