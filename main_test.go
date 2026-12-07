@@ -121,3 +121,11 @@ func TestExtractCookiePreservesDuplicateJSessionID(t *testing.T) {
 		t.Fatalf("cookie was modified: got %q want %q", got, want)
 	}
 }
+
+func TestParseSlotsTcBoxWithoutUpMsgIsUnknown(t *testing.T) {
+	task := Task{HospName: "医院", DepartName: "科室", DoctorName: "医生"}
+	_, _, err := parseSlots(`<div id="tc_box"></div>`, task, "2026/12/08", "上午")
+	if !errors.Is(err, errUnexpectedBody) {
+		t.Fatalf("expected ambiguous empty body to be unknown, got %v", err)
+	}
+}
