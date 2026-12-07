@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -88,29 +89,23 @@ func TestParseSlotsUnknownIsNotNoSlots(t *testing.T) {
 	}
 }
 
-func TestValidateConfigRequiresLoopbackAndGentlePolling(t *testing.T) {
+func TestValidateConfigAllowsAllListenInterfacesAndGentlePolling(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.WebAddr = ":12320"
-	if err := validateConfig(cfg); err == nil {
-		t.Fatal("expected wildcard web bind to be rejected")
+	for _, addr := range []string{":12320", "0.0.0.0:12320", "192.168.60.179:12320", "203.0.113.8:12320", "127.0.0.1:12320"} {
+		cfg.WebAddr = addr
+		if err := validateConfig(cfg); err != nil { t.Errorf("listen address %q should be accepted: %v", addr, err) }
 	}
 	cfg.WebAddr = defaultWebAddr
 	cfg.IntervalMinSec = 30
-	if err := validateConfig(cfg); err == nil {
-		t.Fatal("expected aggressive polling to be rejected")
-	}
+	if err := validateConfig(cfg); err == nil { t.Fatal("expected aggressive polling to be rejected") }
 }
 
-func TestIsLoopbackListenAddr(t *testing.T) {
-	for _, addr := range []string{"127.0.0.1:12320", "[::1]:12320", "localhost:12320"} {
-		if !isLoopbackListenAddr(addr) {
-			t.Errorf("expected %q to be loopback", addr)
-		}
+func TestValidListenAddrOnlyChecksSyntax(t *testing.T) {
+	for _, addr := range []string{":12320", "0.0.0.0:12320", "192.168.1.20:12320", "203.0.113.8:12320", "127.0.0.1:12320"} {
+		if !validListenAddr(addr) { t.Errorf("expected %q to pass syntax validation", addr) }
 	}
-	for _, addr := range []string{":12320", "0.0.0.0:12320", "192.168.1.20:12320"} {
-		if isLoopbackListenAddr(addr) {
-			t.Errorf("expected %q to be rejected", addr)
-		}
+	for _, addr := range []string{"", "12320", ":bad", ":0", ":65536"} {
+		if validListenAddr(addr) { t.Errorf("expected malformed address %q to be rejected", addr) }
 	}
 }
 
@@ -193,77 +188,37 @@ func TestChinaDayStartIsLocalMidnight(t *testing.T) {
 	}
 }
 
-func TestLANListenPolicyAndPanelRequest(t *testing.T) {
-	if !isAllowedListenAddr("0.0.0.0:12320", true) {
-		t.Fatal("allow_lan should permit wildcard bind")
-	}
-	if !isAllowedListenAddr("192.168.60.179:12320", true) {
-		t.Fatal("allow_lan should permit private IPv4 bind")
-	}
-	if isAllowedListenAddr("0.0.0.0:12320", false) {
-		t.Fatal("wildcard bind must remain disabled without allow_lan")
-	}
-	if isAllowedListenAddr("8.8.8.8:12320", true) {
-		t.Fatal("public address must never be accepted as a LAN bind")
-	}
 
-	req := httptest.NewRequest(http.MethodPost, "http://192.168.60.179:12320/cookie", nil)
-	req.Host = "192.168.60.179:12320"
-	req.RemoteAddr = "192.168.60.20:54321"
-	req.Header.Set("Origin", "http://192.168.60.179:12320")
-	if !isAllowedPanelRequest(req, true) || !samePanelOrigin(req, req.Header.Get("Origin"), true) {
-		t.Fatal("same-origin private LAN request should be accepted")
+func TestWebHandlerHasNoSourceOriginOrMethodGate(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.AllowInsecureHTTP = true
+	cfg.WebAddr = "0.0.0.0:12320"
+	app := newApp(t.TempDir()+"/config.json", cfg)
+	handler, err := app.webHandler()
+	if err != nil { t.Fatal(err) }
+	cases := []struct{ method, path, body string }{
+		{http.MethodGet, "/", ""},
+		{http.MethodPut, "/", ""},
+		{http.MethodGet, "/check", ""},
+		{http.MethodDelete, "/pause", ""},
+		{http.MethodPut, "/cookie", "raw=Cookie%3A+JSESSIONID%3Dtest"},
 	}
-	if isAllowedPanelRequest(req, false) {
-		t.Fatal("LAN request must be rejected when allow_lan is false")
-	}
-
-	// Origin may legitimately differ due to an IP alias, mDNS name or proxy.
-	// The explicit LAN mode uses the peer's private IP as the access boundary.
-	for _, origin := range []string{
-		"http://192.168.60.21:12320",
-		"http://n1.local:12320",
-		"https://panel.example.internal",
-		"https://another-origin.example",
-	} {
-		req.Header.Set("Origin", origin)
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, "http://foreign.example:12320"+tc.path, strings.NewReader(tc.body))
+		req.Host = "foreign.example:12320"
+		req.RemoteAddr = "203.0.113.44:45678"
+		req.Header.Set("Origin", "https://unrelated.example")
+		if tc.body != "" { req.Header.Set("Content-Type", "application/x-www-form-urlencoded") }
 		rec := httptest.NewRecorder()
-		if !allowPanelPost(rec, req, true) {
-			t.Fatalf("LAN POST should not be blocked by Origin %q: %s", origin, rec.Body.String())
+		handler.ServeHTTP(rec, req)
+		if rec.Code == http.StatusForbidden || rec.Code == http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s blocked: status=%d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
 }
 
-func TestLoopbackOriginAliasesAndPort(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:12320/cookie", nil)
-	req.Host = "127.0.0.1:12320"
-	req.RemoteAddr = "127.0.0.1:54321"
-	if !samePanelOrigin(req, "http://localhost:12320", false) {
-		t.Fatal("localhost and 127.0.0.1 aliases should be accepted")
-	}
-	if samePanelOrigin(req, "http://localhost:18080", false) {
-		t.Fatal("different port must be rejected")
-	}
-}
-
-func TestApplyDefaultsMigratesPreviousDefaultPort(t *testing.T) {
-	cfg := Config{WebAddr: "127.0.0.1:8080"}
+func TestApplyDefaultsOpensWildcardPort12320(t *testing.T) {
+	cfg := Config{WebAddr: "127.0.0.1:12320"}
 	applyDefaults(&cfg)
-	if cfg.WebAddr != "127.0.0.1:12320" {
-		t.Fatalf("old default port should migrate to 12320, got %q", cfg.WebAddr)
-	}
-}
-
-func TestAllowPanelPostStillRejectsNonLANPeer(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "http://192.168.60.179:12320/cookie", nil)
-	req.Host = "192.168.60.179:12320"
-	req.RemoteAddr = "203.0.113.25:54321"
-	req.Header.Set("Origin", "https://anywhere.example")
-	rec := httptest.NewRecorder()
-	if allowPanelPost(rec, req, true) {
-		t.Fatal("non-private remote peer must not be accepted")
-	}
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403, got %d", rec.Code)
-	}
+	if cfg.WebAddr != "0.0.0.0:12320" { t.Fatalf("expected wildcard port 12320, got %q", cfg.WebAddr) }
 }
