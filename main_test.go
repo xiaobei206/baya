@@ -74,8 +74,8 @@ func TestParseSlotsRejectsImpossibleCounters(t *testing.T) {
 }
 
 func TestParseSlotsUnknownIsNotNoSlots(t *testing.T) {
-	task := Task{HospName: "医院", DepartName: "科室", DoctorName: "医生"}
-	_, _, err := parseSlots(`<html>unexpected login page</html>`, task, "2026/12/08", "上午")
+	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
+	_, _, err := parseSlots(`<html>unexpected login page</html>`, candidate)
 	if !errors.Is(err, errUnexpectedBody) {
 		t.Fatalf("expected unknown response error, got %v", err)
 	}
@@ -130,9 +130,9 @@ func TestExtractCookiePreservesDuplicateJSessionID(t *testing.T) {
 	}
 }
 
-func TestParseSlotsTcBoxWithoutUpMsgIsUnknown(t *testing.T) {
-	task := Task{HospName: "医院", DepartName: "科室", DoctorName: "医生"}
-	_, _, err := parseSlots(`<div id="tc_box"></div>`, task, "2026/12/08", "上午")
+func TestParseSlotsTcBoxWithoutUpMessageIsUnknown(t *testing.T) {
+	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
+	_, _, err := parseSlots(`<div class="tc_box"></div>`, candidate)
 	if !errors.Is(err, errUnexpectedBody) {
 		t.Fatalf("expected ambiguous empty body to be unknown, got %v", err)
 	}
