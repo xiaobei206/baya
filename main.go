@@ -1244,12 +1244,11 @@ func samePanelOrigin(r *http.Request, rawOrigin string, allowLAN bool) bool {
 }
 
 func allowPanelPost(w http.ResponseWriter, r *http.Request, allowLAN bool) bool {
+	// Access is controlled by the TCP peer address and the panel bind policy.
+	// Do not compare Origin: browsers can legitimately report a different
+	// private-IP alias, mDNS name, or reverse-proxy hostname for the same LAN panel.
 	if !isAllowedPanelRequest(r, allowLAN) {
 		http.Error(w, "仅允许本机或已启用的私有局域网访问", http.StatusForbidden)
-		return false
-	}
-	if origin := r.Header.Get("Origin"); origin != "" && !samePanelOrigin(r, origin, allowLAN) {
-		http.Error(w, "Origin 不匹配：请通过当前面板地址提交", http.StatusForbidden)
 		return false
 	}
 	setSecurityHeaders(w)
