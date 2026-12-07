@@ -492,6 +492,7 @@ var (
 	attrValueRE    = regexp.MustCompile("(?is)\\b([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
 	loadCallRE     = regexp.MustCompile("(?is)loadTimeList\\s*\\((.*)\\)")
 	upMessageRE    = regexp.MustCompile("(?i)upMessage\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*['\"]([^'\"]+)['\"]\\s*,\\s*['\"]?(\\d+)['\"]?\\s*,\\s*['\"]?(\\d+)['\"]?\\s*\\)")
+	slotClockRE   = regexp.MustCompile(`\b(\d{1,2}):([0-5]\d)(?::([0-5]\d))?\b`)
 	totalPagesRE   = regexp.MustCompile("(?is)共\\s*<span[^>]*>\\s*(\\d+)\\s*</span>\\s*页")
 	pipetableRE    = regexp.MustCompile("(?is)<table\\b[^>]*\\bid\\s*=\\s*['\"]pipetable['\"][^>]*>")
 )
@@ -695,6 +696,22 @@ func (a *App) querySchedulePage(cookie string, task Task, weekth, pageNum int) (
 	return parseSchedulePage(string(body), task)
 }
 
+func normalizeSlotTime(value string) (string, error) {
+	match := slotClockRE.FindStringSubmatch(strings.TrimSpace(value))
+	if len(match) < 3 {
+		return "", fmt.Errorf("排班时间格式无法识别：%q", value)
+	}
+	hour, err := strconv.Atoi(match[1])
+	if err != nil || hour > 23 {
+		return "", fmt.Errorf("排班小时无效：%q", value)
+	}
+	minute, err := strconv.Atoi(match[2])
+	if err != nil || minute > 59 {
+		return "", fmt.Errorf("排班分钟无效：%q", value)
+	}
+	return fmt.Sprintf("%02d:%02d", hour, minute), nil
+}
+
 func parseSlots(body string, candidate ScheduleCandidate) ([]AvailableSlot, int, error) {
 	if strings.Contains(body, "请重新登录") || strings.Contains(body, "无效操作") {
 		return nil, 0, errSessionExpired
@@ -713,11 +730,19 @@ func parseSlots(body string, candidate ScheduleCandidate) ([]AvailableSlot, int,
 		if err1 != nil || err2 != nil || totalNum < 0 || num < 0 {
 			return nil, 0, fmt.Errorf("排班人数数据异常：totalNum=%q num=%q", m[3], m[4])
 		}
+		startTime, err := normalizeSlotTime(m[1])
+		if err != nil {
+			return nil, 0, err
+		}
+		endTime, err := normalizeSlotTime(m[2])
+		if err != nil {
+			return nil, 0, err
+		}
 		available := num < totalNum
-		key := strings.Join([]string{candidate.HospName, candidate.DepartName, candidate.DoctorName, candidate.WorkDate, candidate.WorkType, m[1], m[2]}, "|")
+		key := strings.Join([]string{candidate.HospName, candidate.DepartName, candidate.DoctorName, candidate.WorkDate, candidate.WorkType, startTime, endTime}, "|")
 		slots = append(slots, AvailableSlot{
 			Key: key, HospName: candidate.HospName, DepartName: candidate.DepartName, DoctorName: candidate.DoctorName,
-			WorkDate: candidate.WorkDate, WorkType: candidate.WorkType, StartTime: m[1], EndTime: m[2],
+			WorkDate: candidate.WorkDate, WorkType: candidate.WorkType, StartTime: startTime, EndTime: endTime,
 			Booked: num, Total: totalNum, Remain: totalNum - num, Available: available,
 		})
 	}
