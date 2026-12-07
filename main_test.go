@@ -218,13 +218,19 @@ func TestLANListenPolicyAndPanelRequest(t *testing.T) {
 		t.Fatal("LAN request must be rejected when allow_lan is false")
 	}
 
-	req.Header.Set("Origin", "http://evil.example:12320")
-	if samePanelOrigin(req, req.Header.Get("Origin"), true) {
-		t.Fatal("foreign Origin must be rejected")
-	}
-	req.Header.Set("Origin", "http://192.168.60.21:12320")
-	if samePanelOrigin(req, req.Header.Get("Origin"), true) {
-		t.Fatal("different private LAN Origin must be rejected")
+	// Origin may legitimately differ due to an IP alias, mDNS name or proxy.
+	// The explicit LAN mode uses the peer's private IP as the access boundary.
+	for _, origin := range []string{
+		"http://192.168.60.21:12320",
+		"http://n1.local:12320",
+		"https://panel.example.internal",
+		"https://another-origin.example",
+	} {
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		if !allowPanelPost(rec, req, true) {
+			t.Fatalf("LAN POST should not be blocked by Origin %q: %s", origin, rec.Body.String())
+		}
 	}
 }
 
@@ -245,5 +251,19 @@ func TestApplyDefaultsMigratesPreviousDefaultPort(t *testing.T) {
 	applyDefaults(&cfg)
 	if cfg.WebAddr != "127.0.0.1:12320" {
 		t.Fatalf("old default port should migrate to 12320, got %q", cfg.WebAddr)
+	}
+}
+
+func TestAllowPanelPostStillRejectsNonLANPeer(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.60.179:12320/cookie", nil)
+	req.Host = "192.168.60.179:12320"
+	req.RemoteAddr = "203.0.113.25:54321"
+	req.Header.Set("Origin", "https://anywhere.example")
+	rec := httptest.NewRecorder()
+	if allowPanelPost(rec, req, true) {
+		t.Fatal("non-private remote peer must not be accepted")
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", rec.Code)
 	}
 }
