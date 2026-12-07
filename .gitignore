@@ -1,0 +1,10 @@
+# Local secrets and runtime state
+config.json
+*.log
+*.tmp
+*.db
+
+# Build outputs
+/dist/
+/baya
+/baya.exe
