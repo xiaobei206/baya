@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	defaultWebAddr  = "127.0.0.1:12320"
+	defaultWebAddr  = "0.0.0.0:12320"
 	defaultEndpoint = "http://www.jssz12320.cn/hrs/register_loadTimeList"
 	defaultScheduleEndpoint = "http://www.jssz12320.cn/hrs/load_doc_schedule"
 	appointmentURL  = "http://www.jssz12320.cn/hrs/step01"
@@ -45,7 +45,6 @@ var (
 
 type Config struct {
 	WebAddr           string     `json:"web_addr"`
-	AllowLAN          bool       `json:"allow_lan"`
 	Endpoint          string     `json:"endpoint"`
 	ScheduleEndpoint  string     `json:"schedule_endpoint"`
 	AllowInsecureHTTP bool       `json:"allow_insecure_http"`
@@ -159,7 +158,7 @@ func loadConfig(path string) (Config, error) {
 
 func applyDefaults(cfg *Config) {
 	// Migrate the previous default panel port without overriding custom binds.
-	if cfg.WebAddr == "127.0.0.1:8080" {
+	if cfg.WebAddr == "127.0.0.1:8080" || cfg.WebAddr == "127.0.0.1:12320" || cfg.WebAddr == "localhost:12320" {
 		cfg.WebAddr = defaultWebAddr
 	}
 	if cfg.WebAddr == "" {
@@ -211,8 +210,8 @@ func validate12320Endpoint(raw, expectedPath string) error {
 }
 
 func validateConfig(cfg Config) error {
-	if !isAllowedListenAddr(cfg.WebAddr, cfg.AllowLAN) {
-		return fmt.Errorf("web_addr 不被允许；本机模式使用 %s，局域网模式请设置 allow_lan=true 并绑定 0.0.0.0 或私有局域网 IP", defaultWebAddr)
+	if !validListenAddr(cfg.WebAddr) {
+		return fmt.Errorf("web_addr 格式无效，请使用 host:port 格式，例如 %s", defaultWebAddr)
 	}
 	if err := validate12320Endpoint(cfg.ScheduleEndpoint, "/hrs/load_doc_schedule"); err != nil {
 		return fmt.Errorf("schedule_endpoint: %w", err)
@@ -239,47 +238,11 @@ func validateConfig(cfg Config) error {
 	return nil
 }
 
-func splitHostPortOrHost(raw string) (string, string) {
-	if host, port, err := net.SplitHostPort(raw); err == nil {
-		return strings.Trim(host, "[]"), port
-	}
-	return strings.Trim(raw, "[]"), ""
-}
-
-func isPrivateOrLoopbackIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		return v4.IsPrivate()
-	}
-	return ip.IsPrivate()
-}
-
-func isAllowedListenAddr(addr string, allowLAN bool) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() {
-		return true
-	}
-	return allowLAN && (ip.IsPrivate() || ip.IsUnspecified())
-}
-
-// Retained for tests that need the strict, loopback-only policy.
-func isLoopbackListenAddr(addr string) bool {
-	return isAllowedListenAddr(addr, false)
+func validListenAddr(addr string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil { return false }
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func saveConfig(path string, cfg Config) error {
@@ -417,10 +380,7 @@ func extractCookie(raw string) (string, error) {
 	if s == "" {
 		return "", errors.New("内容为空")
 	}
-	if len(s) > 64*1024 {
-		return "", errors.New("输入超过 64 KiB，拒绝处理")
-	}
-	if strings.HasPrefix(strings.ToLower(s), "cookie:") {
+		if strings.HasPrefix(strings.ToLower(s), "cookie:") {
 		candidate := strings.TrimSpace(s[len("cookie:"):])
 		if validCookieHeader(candidate) {
 			return candidate, nil
@@ -1076,52 +1036,37 @@ h1{font-size:22px;margin:0 0 6px}.muted{color:#667085;font-size:13px}.status{dis
 textarea{box-sizing:border-box;width:100%;min-height:126px;resize:vertical;padding:10px;border:1px solid #cbd2dc;border-radius:8px;font:12px ui-monospace,monospace}button{border:0;border-radius:8px;background:#175cd3;color:white;padding:9px 14px;font-size:14px;cursor:pointer;margin:8px 8px 0 0}button.secondary{background:#475467}button.danger{background:#b42318}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#101828;color:#e4e7ec;border-radius:8px;padding:12px;max-height:300px;overflow:auto;font-size:12px}.row{display:flex;gap:12px;flex-wrap:wrap}.row span{min-width:180px}.notice{background:#fffaeb;border:1px solid #fedf89;padding:10px 12px;border-radius:8px;color:#854a0e;font-size:13px;line-height:1.6}
 </style></head><body>
-<div class="card"><h1>苏州 12320 号源雷达</h1><div class="muted">本机管理面板 · 只读监控 · 人工完成最终挂号</div><p>当前状态：<span class="status {{if .Paused}}bad{{else}}ok{{end}}">{{.Status}}</span></p>
+<div class="card"><h1>苏州 12320 号源雷达</h1><div class="muted">管理面板 · 不限制访问来源和请求方法 · 只读监控</div><p>当前状态：<span class="status {{if .Paused}}bad{{else}}ok{{end}}">{{.Status}}</span></p>
 <div class="row"><span class="muted">Cookie 更新时间：{{.CookieTime}}</span><span class="muted">导入后观察时长：{{.CookieAge}}</span><span class="muted">最近巡检：{{.LastCheck}}</span></div><p class="muted">{{.LastSummary}}</p>
 <form method="POST" action="/check"><button class="secondary" type="submit">立即巡检</button></form>
 <form method="POST" action="/pause"><button class="danger" type="submit">暂停监控</button></form>
 </div>
 <div class="card"><h2>更新登录 Cookie</h2><p class="muted">可粘贴 Cookie 请求头，也可粘贴 Chrome「Copy as cURL」整段命令。程序只提取 Cookie，不保存整段 cURL，也不会在日志中显示凭证。</p>
 <form method="POST" action="/cookie"><textarea name="raw" required autocomplete="off" spellcheck="false" placeholder="Cookie: JSESSIONID=...; 其他Cookie=...\n\n或粘贴完整 curl 命令"></textarea><br><button type="submit">保存 Cookie 并恢复监控</button></form>
-<p class="muted">本页面仅监听 127.0.0.1。不要将面板转发到公网，不要把真实 Cookie 发到聊天或提交到 GitHub。</p></div>
+<p class="muted">面板监听所有网卡，任何能访问此端口的设备都可操作。面板没有登录认证，请仅在可信内网使用，切勿暴露到公网。</p></div>
 <div class="card"><h2>监控任务</h2>{{if .Tasks}}<ul>{{range .Tasks}}<li>{{.}}</li>{{end}}</ul>{{else}}<p class="muted">尚未配置任务。编辑本地 config.json 的 tasks 后重启程序。</p>{{end}}</div>
 <div class="card"><h2>最近日志</h2><pre>{{.LogsText}}</pre></div>
 <div class="notice">安全提示：当前配置中的接口地址为 HTTP。HTTP 不加密传输 Cookie，只有在你确认网站没有 HTTPS 接口、且使用可信网络时才运行；不要在公共 Wi-Fi 下使用。程序不会自动提交预约，也不会尝试绕过图形/短信验证码。</div>
 </body></html>`
 
-func (a *App) startWeb() error {
+func (a *App) webHandler() (http.Handler, error) {
 	tmpl, err := template.New("index").Parse(pageHTML)
-	if err != nil {
-		return err
-	}
+	if err != nil { return nil, err }
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !isAllowedPanelRequest(r, a.cfg.AllowLAN) {
-			http.Error(w, "仅允许本机 GET", http.StatusForbidden)
-			return
-		}
 		setSecurityHeaders(w)
 		s := a.snapshot()
 		logs := make([]string, len(s.Logs))
-		for i := range s.Logs {
-			logs[len(s.Logs)-1-i] = s.Logs[i]
-		}
+		for i := range s.Logs { logs[len(s.Logs)-1-i] = s.Logs[i] }
 		data := map[string]any{"Paused": s.Paused, "Status": s.Status, "CookieTime": s.CookieTime, "CookieAge": s.CookieAge,
 			"LastCheck": s.LastCheck, "LastSummary": s.LastSummary, "LogsText": strings.Join(logs, "\n"), "Tasks": s.Tasks}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = tmpl.Execute(w, data)
 	})
 	mux.HandleFunc("/cookie", func(w http.ResponseWriter, r *http.Request) {
-		if !allowPanelPost(w, r, a.cfg.AllowLAN) {
-			return
-		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+		setSecurityHeaders(w)
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "表单无效或超过 64 KiB", http.StatusBadRequest)
+			http.Error(w, "表单无效", http.StatusBadRequest)
 			return
 		}
 		if err := a.updateCookie(r.FormValue("raw")); err != nil {
@@ -1131,24 +1076,12 @@ func (a *App) startWeb() error {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
-		if !allowPanelPost(w, r, a.cfg.AllowLAN) {
-			return
-		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
+		setSecurityHeaders(w)
 		a.wake()
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	mux.HandleFunc("/pause", func(w http.ResponseWriter, r *http.Request) {
-		if !allowPanelPost(w, r, a.cfg.AllowLAN) {
-			return
-		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
+		setSecurityHeaders(w)
 		a.mu.Lock()
 		a.paused = true
 		a.status = "已手动暂停"
@@ -1156,8 +1089,16 @@ func (a *App) startWeb() error {
 		a.addLog("用户手动暂停监控")
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
-	server := &http.Server{Addr: a.cfg.WebAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
-	a.addLog("管理面板已启动，监听地址：%s；局域网访问：%t", a.cfg.WebAddr, a.cfg.AllowLAN)
+	return mux, nil
+}
+
+func (a *App) startWeb() error {
+	handler, err := a.webHandler()
+	if err != nil { return err }
+	a.addLog("管理面板已启动，监听地址：%s（不限制来源 IP、Origin 或请求方法）", a.cfg.WebAddr)
+	server := &http.Server{Addr: a.cfg.WebAddr, Handler: handler,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 	return server.ListenAndServe()
 }
 
@@ -1167,92 +1108,6 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-}
-
-func panelHost(raw string, allowLAN bool) (host, port string, loopback, ok bool) {
-	host, port = splitHostPortOrHost(raw)
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if host == "localhost" {
-		return host, port, true, true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return "", "", false, false
-	}
-	loopback = ip.IsLoopback()
-	if !loopback && !(allowLAN && ip.IsPrivate()) {
-		return "", "", false, false
-	}
-	return host, port, loopback, true
-}
-
-func panelPort(port, scheme string) string {
-	if port != "" {
-		return port
-	}
-	if strings.EqualFold(scheme, "https") {
-		return "443"
-	}
-	return "80"
-}
-
-func isAllowedPanelRequest(r *http.Request, allowLAN bool) bool {
-	if r.Host == "" {
-		return false
-	}
-	if _, _, _, ok := panelHost(r.Host, allowLAN); !ok {
-		return false
-	}
-	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return false
-	}
-	remoteIP := net.ParseIP(remoteHost)
-	if remoteIP == nil {
-		return false
-	}
-	if remoteIP.IsLoopback() {
-		return true
-	}
-	return allowLAN && remoteIP.IsPrivate()
-}
-
-func samePanelOrigin(r *http.Request, rawOrigin string, allowLAN bool) bool {
-	u, err := url.Parse(rawOrigin)
-	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return false
-	}
-	requestScheme := "http"
-	if r.TLS != nil {
-		requestScheme = "https"
-	}
-	if !strings.EqualFold(u.Scheme, requestScheme) {
-		return false
-	}
-	reqHost, reqPort, reqLoopback, reqOK := panelHost(r.Host, allowLAN)
-	originHost, originPort, originLoopback, originOK := panelHost(u.Host, allowLAN)
-	if !reqOK || !originOK || panelPort(reqPort, requestScheme) != panelPort(originPort, requestScheme) {
-		return false
-	}
-	// On the same machine, localhost/127.0.0.1/::1 are interchangeable.
-	if reqLoopback && originLoopback {
-		return true
-	}
-	// For LAN access, require the same private address to avoid accepting a
-	// cross-origin form from an unrelated device on the same subnet.
-	return strings.EqualFold(reqHost, originHost)
-}
-
-func allowPanelPost(w http.ResponseWriter, r *http.Request, allowLAN bool) bool {
-	// Access is controlled by the TCP peer address and the panel bind policy.
-	// Do not compare Origin: browsers can legitimately report a different
-	// private-IP alias, mDNS name, or reverse-proxy hostname for the same LAN panel.
-	if !isAllowedPanelRequest(r, allowLAN) {
-		http.Error(w, "仅允许本机或已启用的私有局域网访问", http.StatusForbidden)
-		return false
-	}
-	setSecurityHeaders(w)
-	return true
 }
 
 func main() {
@@ -1272,6 +1127,7 @@ func main() {
 		if err := app.startWeb(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			app.addLog("管理面板启动失败：%v", err)
 			log.Printf("管理面板启动失败：%v", err)
+			stop()
 		}
 	}()
 	app.addLog("程序启动；如首次使用，请编辑 config.json 配置 tasks 和 QQ 邮箱")
