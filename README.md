@@ -1,43 +1,37 @@
-# baya — 苏州 12320 号源雷达
+# baya v1.0.0 — 苏州 12320 号源雷达
 
-Go 编写的 12320 排班查询和邮件提醒工具。正常使用不需要编辑 JSON：浏览器面板直接填写医院、科室、医生，导入 Cookie，点击立即巡检即可查看每个时段的预约计数。
+Go 编写的 12320 排班查询和邮件提醒工具。程序版本统一使用语义版本号（当前 **1.0.0**），网页右上角显示版本，并可从“设置”中检查和安装更新。
 
 ## 面板
 
-运行程序后打开 `http://<运行设备IP>:12320`。
+运行程序后打开 http://<运行设备IP>:12320。
 
-- **排班查询**：填写医院、科室、医生，点“立即巡检并显示排班”。显示所有查到的时段，包括已满时段；格式如 `3/3 已满`、`3/4 有号·余1`。
-- **Cookie**：粘贴 Cookie 请求头或 Chrome Copy as cURL。凭证保存在程序本机目录，不会输出到日志。
-- **邮件**：填写 QQ 邮箱发件人、收件人、SMTP 授权码，保存后显示已保存；点“测试发送邮件”验证配置。
-- **手动巡检**：每次完整手动巡检都会发送一封结果邮件；即使无号，也发送“无可预约时段”报告。
-- **自动邮件**：只有发现新开放时段时发提醒，标题形如 `[12320桑磊有号]苏州市华夏口腔医院 口腔颌面外科专家门诊 2026/12/11 09:30-10:00`。
-- **巡检时间**：可设置白天间隔、夜间起止时间，以及夜间暂停或低频模式。默认白天 5–7 分钟随机一次，23:00–07:00 每小时一次；手动巡检不受夜间计划限制。
+- **排班查询**：填写医院、科室、医生，点击立即巡检，显示所有查到的时段，包括已满时段。
+- **Cookie**：粘贴 Cookie 请求头或 Chrome Copy as cURL，凭证仅保存在本机配置。
+- **邮件**：配置 QQ 邮箱和 SMTP 授权码；手动巡检发送完整报告，自动巡检仅提醒新开放时段。
+- **巡检频次**：设置白天轮询间隔、夜间时间窗口和夜间模式。
+- **设置 → 检查更新**：查询 GitHub 最新语义版本；发现新版本后自动下载当前平台程序，核对 SHA256SUMS.txt，校验系统/CPU 架构，备份旧程序后替换并重启。
+- **设置 → 上传更新**：上传从 GitHub Release 下载的当前设备程序文件。N1 使用 baya-linux-arm64；Windows x64 使用 baya-windows-amd64.exe。程序会检查文件格式和架构，不接受错误平台的文件。
+
+自动更新需要程序目录有写权限。Linux 服务模式下会退出当前进程，由 procd、Supervisor 或 systemd 自动拉起；手动运行时会尝试启动重启辅助进程。Windows 会在主程序退出后由 PowerShell 替换文件并重启。更新前的程序备份为可执行文件旁的 .previous 文件。
 
 ## N1 一键安装
 
 在 N1 (aarch64 / ARM64) 上以 root 执行：
 
-```sh
-curl -fsSL https://github.com/xiaobei206/baya/releases/latest/download/install-n1.sh | sudo sh
-```
+curl -fsSL https://github.com/xiaobei206/baya/releases/latest/download/install-n1.sh -o /tmp/baya-install-n1.sh
+sh /tmp/baya-install-n1.sh
 
-脚本会自动检测 ARM64、下载最新 Go 二进制、准备配置目录和开机守护。系统已有 Supervisor 时使用 Supervisor；iStoreOS/OpenWrt 使用 procd；普通 Linux 使用 systemd。重复执行脚本可升级程序，原有配置不会覆盖。
+安装脚本会下载最新 Linux ARM64 二进制、验证 SHA256，并配置 Supervisor、iStoreOS/OpenWrt procd 或 systemd 开机守护。重复执行不会覆盖已有配置。
 
-安装后从 PC 打开 `http://<N1局域网IP>:12320`。
+安装后从 PC 打开 http://<N1局域网IP>:12320。
 
-## 自动构建与发布
+## 发布与测试
 
-GitHub Actions 会测试 Go、交叉编译 Windows x64 和 Linux ARM64，并在主分支的程序或安装脚本更新时发布可供一键安装脚本下载的 Release。
+程序版本在 update.go 的 appVersion 常量中统一维护。GitHub Actions 按 v1.0.0 这样的语义版本命名 Release，构建 Windows x64 和 Linux ARM64 文件，并生成 SHA256 校验清单。当前 GitHub Actions 若不允许创建新 Release，会更新现有 Release 的资产作为兼容回退；要创建全新版本 Release，可在仓库 Actions Secrets 中添加有 Release 创建权限的 BAYA_RELEASE_TOKEN。
+
+本地检查：gofmt -w .、go test -race ./...、go vet ./...、go build ./...
 
 ## 网络与安全
 
-12320 当前接口使用 HTTP，Cookie 传输不加密。只在可信家庭/办公网络使用。面板监听所有网卡且没有登录认证，不要映射公网。本程序只读排班并提醒，不自动提交预约。
-
-## 本地开发
-
-```sh
-gofmt -w .
-go test -race ./...
-go vet ./...
-go build ./...
-```
+12320 当前接口使用 HTTP，Cookie 传输不加密。面板监听所有网卡且没有登录认证，请仅在可信的家庭/办公网络使用，不要映射到公网。本程序只读排班并提醒，不会自动挂号。
