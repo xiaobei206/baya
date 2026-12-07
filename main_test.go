@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"strings"
 	"testing"
 	"time"
 )
@@ -60,7 +61,7 @@ func TestParseSlotsAvailabilityAndSessionExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 || len(slots) != 1 || slots[0].Remain != 3 || slots[0].Booked != 1 {
+	if count != 2 || len(slots) != 2 || slots[0].Remain != 3 || slots[0].Booked != 1 || !slots[0].Available || slots[1].Available {
 		t.Fatalf("unexpected parse: count=%d slots=%+v", count, slots)
 	}
 	_, _, err = parseSlots(`<div>请重新登录</div>`, candidate)
@@ -76,8 +77,8 @@ func TestParseSlotsOnsiteOverbookingRemainsRed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("over-capacity booked count is red/full, not a parser failure: %v", err)
 	}
-	if count != 1 || len(slots) != 0 {
-		t.Fatalf("5/3 must not be classified as available: count=%d slots=%+v", count, slots)
+	if count != 1 || len(slots) != 1 || slots[0].Available || slots[0].Booked != 5 || slots[0].Total != 3 {
+		t.Fatalf("5/3 must remain visible as full: count=%d slots=%+v", count, slots)
 	}
 }
 
@@ -109,15 +110,12 @@ func TestValidListenAddrOnlyChecksSyntax(t *testing.T) {
 	}
 }
 
-func TestValidateConfigRequiresExplicitHTTPOptIn(t *testing.T) {
+func TestValidateConfigDefaultsToTheKnownHTTP12320Endpoints(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Tasks = []Task{{HospName: "医院", DepartName: "科室", DoctorName: "医生"}}
-	if err := validateConfig(cfg); err == nil {
-		t.Fatal("expected HTTP cookie transport to require explicit opt-in")
-	}
-	cfg.AllowInsecureHTTP = true
+	cfg.AllowInsecureHTTP = false
 	if err := validateConfig(cfg); err != nil {
-		t.Fatalf("explicit opt-in should permit configured HTTP endpoint: %v", err)
+		t.Fatalf("known 12320 HTTP endpoints should not require config edits: %v", err)
 	}
 }
 
@@ -221,4 +219,42 @@ func TestApplyDefaultsOpensWildcardPort12320(t *testing.T) {
 	cfg := Config{WebAddr: "127.0.0.1:12320"}
 	applyDefaults(&cfg)
 	if cfg.WebAddr != "0.0.0.0:12320" { t.Fatalf("expected wildcard port 12320, got %q", cfg.WebAddr) }
+}
+
+func TestQuietSchedulePauseAndHourly(t *testing.T) {
+	loc := chinaLocation()
+	night := time.Date(2026, 12, 8, 1, 0, 0, 0, loc)
+	day := time.Date(2026, 12, 8, 12, 0, 0, 0, loc)
+	cfg := defaultConfig()
+	cfg.QuietMode, cfg.QuietStart, cfg.QuietEnd = "pause", "23:00", "07:00"
+	if !isQuietTime(night, cfg.QuietStart, cfg.QuietEnd) || isQuietTime(day, cfg.QuietStart, cfg.QuietEnd) {
+		t.Fatal("overnight quiet window was not identified correctly")
+	}
+	wait := plannedWait(cfg, night)
+	if wait < 5*time.Hour || wait > 7*time.Hour { t.Fatalf("pause should wait until morning, got %v", wait) }
+	cfg.QuietMode, cfg.QuietIntervalSec = "hourly", 3600
+	wait = plannedWait(cfg, night)
+	if wait < 59*time.Minute || wait > 61*time.Minute { t.Fatalf("hourly mode should wait about one hour, got %v", wait) }
+}
+
+func TestParseClockMinutes(t *testing.T) {
+	got, err := parseClockMinutes("23:30")
+	if err != nil || got != 1410 { t.Fatalf("unexpected parse: %d %v", got, err) }
+	if _, err := parseClockMinutes("25:00"); err == nil { t.Fatal("invalid time should fail") }
+}
+
+func TestSplitRecipients(t *testing.T) {
+	got := splitRecipients("a@example.com; b@example.com, c@example.com")
+	if len(got) != 3 || got[2] != "c@example.com" { t.Fatalf("unexpected recipients: %#v", got) }
+}
+
+func TestFormatSlotsIncludesFullAndAvailableSlots(t *testing.T) {
+	slots := []AvailableSlot{
+		{WorkDate:"2026/12/11", WorkType:"上午", StartTime:"08:00", EndTime:"08:30", Booked:3, Total:3},
+		{WorkDate:"2026/12/11", WorkType:"上午", StartTime:"09:30", EndTime:"10:00", Booked:3, Total:4, Remain:1, Available:true},
+	}
+	got := formatSlots(slots)
+	for _, part := range []string{"08:00-08:30", "3/3", "09:30-10:00", "3/4", "有号"} {
+		if !strings.Contains(got, part) { t.Fatalf("report missing %q: %s", part, got) }
+	}
 }
