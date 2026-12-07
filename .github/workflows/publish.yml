@@ -49,8 +49,8 @@ jobs:
       - name: Publish rolling latest release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: baya-${{ github.sha }}
-          name: baya build ${{ github.sha }}
+          tag_name: baya-bdd9649bed1731de6a7a59586b235a7dcc18b8db
+          name: baya build baya-bdd9649bed1731de6a7a59586b235a7dcc18b8db (N1 installer fix)
           target_commitish: ${{ github.sha }}
           make_latest: true
           prerelease: false
