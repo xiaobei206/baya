@@ -17,9 +17,7 @@
       "schedule_dept_query": "",
       "clinic_fee": "0.0",
       "register_fee": "0.0",
-      "expert_fee": "0.0",
-      "work_types": ["上午", "下午"],
-      "dates": []
+      "expert_fee": "0.0"
     }
   ],
   "smtp": {
