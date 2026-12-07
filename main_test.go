@@ -87,6 +87,75 @@ func TestParseSlotsNormalizesJavascriptDateTimeStrings(t *testing.T) {
 	}
 }
 
+func TestNormalizeAndCompareSemanticVersions(t *testing.T) {
+	got, err := normalizeVersion("v1.0.0")
+	if err != nil || got != "1.0.0" {
+		t.Fatalf("normalizeVersion: got %q err=%v", got, err)
+	}
+	for _, tc := range []struct {
+		left, right string
+		want int
+	}{
+		{"1.0.0", "1.0.0", 0},
+		{"1.0.1", "1.0.0", 1},
+		{"1.0.0", "1.0.1", -1},
+		{"1.10.0", "1.9.9", 1},
+	} {
+		got, err := compareVersions(tc.left, tc.right)
+		if err != nil || got != tc.want {
+			t.Errorf("compareVersions(%q, %q) = %d, %v; want %d", tc.left, tc.right, got, err, tc.want)
+		}
+	}
+	if _, err := normalizeVersion("baya-bdd9649"); err == nil {
+		t.Fatal("expected hash-based tag to be rejected as a semantic version")
+	}
+}
+
+func TestReleaseVersionUsesSemanticTagOrReleaseName(t *testing.T) {
+	for _, tc := range []struct {
+		release githubReleaseInfo
+		want string
+	}{
+		{githubReleaseInfo{TagName: "v1.0.0", Name: "baya v1.0.0"}, "1.0.0"},
+		{githubReleaseInfo{TagName: "baya-bdd9649bed1731de6a7a59586b235a7dcc18b8db", Name: "baya v1.0.0"}, "1.0.0"},
+	} {
+		got, err := releaseVersion(tc.release)
+		if err != nil || got != tc.want {
+			t.Errorf("releaseVersion(%+v) = %q, %v; want %q", tc.release, got, err, tc.want)
+		}
+	}
+	if _, err := releaseVersion(githubReleaseInfo{TagName: "baya-bdd9649", Name: "baya build baya-bdd9649"}); err == nil {
+		t.Fatal("expected unversioned release to be rejected")
+	}
+}
+
+func TestDashboardShowsVersionAndUpdateSettings(t *testing.T) {
+	cfg := defaultConfig()
+	app := newApp(t.TempDir()+"/config.json", cfg)
+	handler, err := app.webHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://localhost:12320/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, expected := range []string{"v1.0.0", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("dashboard missing %q", expected)
+		}
+	}
+}
+
+func TestUpdateBinaryRejectsInvalidContent(t *testing.T) {
+	if err := validateUpdateBinary([]byte("not an executable file")); err == nil {
+		t.Fatal("expected invalid update file to be rejected")
+	}
+}
+
 func TestParseSlotsOnsiteOverbookingRemainsRed(t *testing.T) {
 	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
 	body := `<div class="tc_box"><img onmouseover="upMessage('08:30','09:00','3','5')"/></div>`
