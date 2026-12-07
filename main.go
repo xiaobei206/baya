@@ -126,6 +126,7 @@ type App struct {
 	client          *http.Client
 	scanMu          sync.Mutex
 	lastSlots       []AvailableSlot
+	lastSlotsManual bool
 	uiMessage       string
 }
 
@@ -1020,6 +1021,13 @@ func (a *App) monitor(ctx context.Context) {
 		} else {
 			consecutiveErrors = 0
 			netAlertSent = false
+			a.mu.RLock()
+			manualBaseline := a.lastSlotsManual
+			manualKeys := make(map[string]bool)
+			if manualBaseline {
+				for _, previous := range a.lastSlots { if previous.Available { manualKeys[previous.Key] = true } }
+			}
+			a.mu.RUnlock()
 			newSlots := make([]AvailableSlot, 0)
 			knownNow := make(map[string]bool)
 			availableCount := 0
@@ -1027,7 +1035,7 @@ func (a *App) monitor(ctx context.Context) {
 				if slot.Available {
 					availableCount++
 					knownNow[key] = true
-					if !baselineSet || !known[key] { newSlots = append(newSlots, slot) }
+					if (!baselineSet || !known[key]) && !manualKeys[key] { newSlots = append(newSlots, slot) }
 				}
 			}
 			known = knownNow
@@ -1039,6 +1047,7 @@ func (a *App) monitor(ctx context.Context) {
 			a.lastCheckAt = time.Now()
 			a.lastSummary = summary
 			a.lastSlots = allSlots
+			a.lastSlotsManual = false
 			a.mu.Unlock()
 			if len(newSlots) > 0 {
 				newSlots = sortedSlotSlice(newSlots)
@@ -1318,6 +1327,7 @@ func (a *App) runManualCheck(values url.Values) string {
 	summary := fmt.Sprintf("手动巡检完成：%d 次接口请求，查询到 %d 个时段，其中可预约 %d 个", requestCount, len(slots), available)
 	a.mu.Lock()
 	a.lastSlots, a.lastCheckAt, a.lastSummary = slots, time.Now(), summary
+	a.lastSlotsManual = true
 	a.status, a.uiMessage = "手动巡检完成", summary
 	a.mu.Unlock()
 	a.addLog("%s", summary)
