@@ -16,7 +16,7 @@
 ## 快速开始
 
 1. 安装 Go 1.23 或下载项目发布的对应平台二进制（目前尚未发布预编译版本）。
-2. 复制 `config.example.json` 为 `config.json`，编辑 `tasks` 中的医院、科室、医生、费用参数和 `work_types`。当前配置使用 HTTP；如已确认网站没有 HTTPS 接口并接受 Cookie 明文传输风险，才将 `allow_insecure_http` 改为 `true`，否则不要启动监控。
+2. 复制 `config.example.json` 为 `config.json`，编辑 `tasks` 中的医院、科室、医生、挂号类别和费用参数。上午/下午由排班页面自动发现。当前配置使用 HTTP；如已确认网站没有 HTTPS 接口并接受 Cookie 明文传输风险，才将 `allow_insecure_http` 改为 `true`，否则不要启动监控。
 3. 首次运行：
 
    ```sh
@@ -32,7 +32,7 @@
 - `allow_insecure_http`：HTTP 传输 Cookie 有被同网络观察者窃取的风险；默认 `false`。只有确认没有 HTTPS 接口并接受风险时才设为 `true`。
 - `interval_min_sec` / `interval_max_sec`：两轮完整巡检之间的随机等待秒数，最小值强制为 180 秒；默认 300–420 秒。
 - `request_gap_ms`：相邻接口请求的间隔，最小强制 1000 毫秒；默认 1200 毫秒。
-- `days_ahead`：自动扫描今天起未来 N 天，范围 1–60；`dates` 非空时使用显式日期，格式 `YYYY/MM/DD`。
+- `days_ahead`：自动扫描今天起未来 N 天，范围 1–60。当前通过周次接口读取覆盖该日期范围的周排班；尚未提供显式日期白名单。
 - `reg_type`：排班日历接口的挂号类别，页面实测示例为 `2`。
 - `schedule_dept_query`：排班接口的 `deptName` 搜索字段，页面示例为空字符串；`depart_name` 用于从返回 HTML 中筛选目标科室。
 - `smtp`：QQ 邮箱 SMTP_SSL 465；`auth_code` 填 QQ 邮箱生成的 SMTP 授权码，不是网页登录密码。
