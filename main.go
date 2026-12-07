@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	defaultWebAddr  = "127.0.0.1:8080"
+	defaultWebAddr  = "127.0.0.1:12320"
 	defaultEndpoint = "http://www.jssz12320.cn/hrs/register_loadTimeList"
 	defaultScheduleEndpoint = "http://www.jssz12320.cn/hrs/load_doc_schedule"
 	appointmentURL  = "http://www.jssz12320.cn/hrs/step01"
@@ -45,6 +45,7 @@ var (
 
 type Config struct {
 	WebAddr           string     `json:"web_addr"`
+	AllowLAN          bool       `json:"allow_lan"`
 	Endpoint          string     `json:"endpoint"`
 	ScheduleEndpoint  string     `json:"schedule_endpoint"`
 	AllowInsecureHTTP bool       `json:"allow_insecure_http"`
@@ -206,8 +207,8 @@ func validate12320Endpoint(raw, expectedPath string) error {
 }
 
 func validateConfig(cfg Config) error {
-	if !isLoopbackListenAddr(cfg.WebAddr) {
-		return fmt.Errorf("web_addr 必须绑定本机回环地址（例如 %s），禁止直接暴露到局域网", defaultWebAddr)
+	if !isAllowedListenAddr(cfg.WebAddr, cfg.AllowLAN) {
+		return fmt.Errorf("web_addr 不被允许；本机模式使用 %s，局域网模式请设置 allow_lan=true 并绑定 0.0.0.0 或私有局域网 IP", defaultWebAddr)
 	}
 	if err := validate12320Endpoint(cfg.ScheduleEndpoint, "/hrs/load_doc_schedule"); err != nil {
 		return fmt.Errorf("schedule_endpoint: %w", err)
@@ -234,7 +235,27 @@ func validateConfig(cfg Config) error {
 	return nil
 }
 
-func isLoopbackListenAddr(addr string) bool {
+func splitHostPortOrHost(raw string) (string, string) {
+	if host, port, err := net.SplitHostPort(raw); err == nil {
+		return strings.Trim(host, "[]"), port
+	}
+	return strings.Trim(raw, "[]"), ""
+}
+
+func isPrivateOrLoopbackIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.IsPrivate()
+	}
+	return ip.IsPrivate()
+}
+
+func isAllowedListenAddr(addr string, allowLAN bool) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return false
@@ -242,8 +263,19 @@ func isLoopbackListenAddr(addr string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	return allowLAN && (ip.IsPrivate() || ip.IsUnspecified())
+}
+
+// Retained for tests that need the strict, loopback-only policy.
+func isLoopbackListenAddr(addr string) bool {
+	return isAllowedListenAddr(addr, false)
 }
 
 func saveConfig(path string, cfg Config) error {
@@ -1060,7 +1092,7 @@ func (a *App) startWeb() error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !isLocalRequest(r) {
+		if r.Method != http.MethodGet || !isAllowedPanelRequest(r, a.cfg.AllowLAN) {
 			http.Error(w, "仅允许本机 GET", http.StatusForbidden)
 			return
 		}
@@ -1076,7 +1108,7 @@ func (a *App) startWeb() error {
 		_ = tmpl.Execute(w, data)
 	})
 	mux.HandleFunc("/cookie", func(w http.ResponseWriter, r *http.Request) {
-		if !allowLocalPost(w, r) {
+		if !allowPanelPost(w, r, a.cfg.AllowLAN) {
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -1121,7 +1153,7 @@ func (a *App) startWeb() error {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 	server := &http.Server{Addr: a.cfg.WebAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
-	a.addLog("本机管理面板启动：http://%s（仅回环监听）", a.cfg.WebAddr)
+	a.addLog("管理面板已启动，监听地址：%s；局域网访问：%t", a.cfg.WebAddr, a.cfg.AllowLAN)
 	return server.ListenAndServe()
 }
 
@@ -1133,39 +1165,88 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 }
 
-func isLocalRequest(r *http.Request) bool {
+func panelHost(raw string, allowLAN bool) (host, port string, loopback, ok bool) {
+	host, port = splitHostPortOrHost(raw)
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" {
+		return host, port, true, true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", "", false, false
+	}
+	loopback = ip.IsLoopback()
+	if !loopback && !(allowLAN && ip.IsPrivate()) {
+		return "", "", false, false
+	}
+	return host, port, loopback, true
+}
+
+func panelPort(port, scheme string) string {
+	if port != "" {
+		return port
+	}
+	if strings.EqualFold(scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isAllowedPanelRequest(r *http.Request, allowLAN bool) bool {
 	if r.Host == "" {
 		return false
 	}
-	host, _, err := net.SplitHostPort(r.Host)
-	if err != nil {
-		host = r.Host
-	}
-	if !strings.EqualFold(host, "localhost") {
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return false
-		}
+	if _, _, _, ok := panelHost(r.Host, allowLAN); !ok {
+		return false
 	}
 	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return false
 	}
-	ip := net.ParseIP(remoteHost)
-	return ip != nil && ip.IsLoopback()
-}
-
-func allowLocalPost(w http.ResponseWriter, r *http.Request) bool {
-	if !isLocalRequest(r) {
-		http.Error(w, "仅允许本机访问", http.StatusForbidden)
+	remoteIP := net.ParseIP(remoteHost)
+	if remoteIP == nil {
 		return false
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
-			http.Error(w, "Origin 不匹配", http.StatusForbidden)
-			return false
-		}
+	if remoteIP.IsLoopback() {
+		return true
+	}
+	return allowLAN && remoteIP.IsPrivate()
+}
+
+func samePanelOrigin(r *http.Request, rawOrigin string, allowLAN bool) bool {
+	u, err := url.Parse(rawOrigin)
+	if err != nil || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return false
+	}
+	requestScheme := "http"
+	if r.TLS != nil {
+		requestScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, requestScheme) {
+		return false
+	}
+	reqHost, reqPort, reqLoopback, reqOK := panelHost(r.Host, allowLAN)
+	originHost, originPort, originLoopback, originOK := panelHost(u.Host, allowLAN)
+	if !reqOK || !originOK || panelPort(reqPort, requestScheme) != panelPort(originPort, requestScheme) {
+		return false
+	}
+	// On the same machine, localhost/127.0.0.1/::1 are interchangeable.
+	if reqLoopback && originLoopback {
+		return true
+	}
+	// For LAN access, require the same private address to avoid accepting a
+	// cross-origin form from an unrelated device on the same subnet.
+	return strings.EqualFold(reqHost, originHost)
+}
+
+func allowPanelPost(w http.ResponseWriter, r *http.Request, allowLAN bool) bool {
+	if !isAllowedPanelRequest(r, allowLAN) {
+		http.Error(w, "仅允许本机或已启用的私有局域网访问", http.StatusForbidden)
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !samePanelOrigin(r, origin, allowLAN) {
+		http.Error(w, "Origin 不匹配：请通过当前面板地址提交", http.StatusForbidden)
+		return false
 	}
 	setSecurityHeaders(w)
 	return true
