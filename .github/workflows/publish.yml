@@ -35,6 +35,13 @@ jobs:
           cp install-n1.sh release/install-n1.sh
           (cd release && sha256sum baya-windows-amd64.exe baya-linux-arm64 install-n1.sh > SHA256SUMS.txt)
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baya-release-binaries
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish rolling latest release
         uses: softprops/action-gh-release@v2
         with:
