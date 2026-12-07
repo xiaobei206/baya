@@ -24,12 +24,13 @@ case "$ARCH" in
 esac
 
 command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || die "系统需要 curl 或 wget"
-mkdir -p "$APP_DIR" "$CONFIG_DIR" "$LOG_DIR"
+mkdir -p "$APP_DIR" "$CONFIG_DIR" "$LOG_DIR" "$(dirname "$INSTALL_BIN")"
 
 TMP_BIN="${INSTALL_BIN}.new"
 TMP_SUM="/tmp/baya-SHA256SUMS.txt"
 rm -f "$TMP_BIN" "$TMP_SUM"
 say "下载最新 Linux ARM64 程序..."
+say "安装目录：$(dirname "$INSTALL_BIN")"
 if command -v curl >/dev/null 2>&1; then
   curl -fL --retry 3 --connect-timeout 15 "$ASSET_URL" -o "$TMP_BIN" || {
     rm -f "$TMP_BIN"
