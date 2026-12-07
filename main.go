@@ -39,7 +39,6 @@ const (
 var (
 	errSessionExpired = errors.New("会话已失效：服务端要求重新登录")
 	errUnexpectedBody = errors.New("响应结构无法识别；本轮结果作废，不按无号处理")
-	upMsgRE           = regexp.MustCompile(`(?i)upMsg\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?\s*\)`)
 	curlHeaderRE      = regexp.MustCompile(`(?is)(?:-H|--header)\s+(?:"([^"]*)"|'([^']*)'|([^\s]+))`)
 	curlCookieRE      = regexp.MustCompile(`(?is)(?:-b|--cookie)\s+(?:"([^"]*)"|'([^']*)'|([^\s]+))`)
 )
@@ -792,8 +791,9 @@ func (a *App) querySlots(cookie string, candidate ScheduleCandidate) ([]Availabl
 func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[string]AvailableSlot, int, error) {
 	current := make(map[string]AvailableSlot)
 	requestCount := 0
-	now := time.Now().In(chinaLocation())
-	startDate := now.Truncate(24 * time.Hour)
+	loc := chinaLocation()
+	now := time.Now().In(loc)
+	startDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	endDate := startDate.AddDate(0, 0, daysAhead)
 
 	for _, task := range tasks {
