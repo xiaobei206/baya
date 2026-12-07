@@ -50,18 +50,26 @@ func TestExtractCookieRejectsInvalidAndOversized(t *testing.T) {
 }
 
 func TestParseSlotsAvailabilityAndSessionExpiry(t *testing.T) {
-	task := Task{HospName: "医院", DepartName: "科室", DoctorName: "医生"}
-	body := `<div id="tc_box"></div><script>upMsg('08:00','08:30','3','1');upMsg('08:30','09:00','2','2');</script>`
-	slots, count, err := parseSlots(body, task, "2026/12/08", "上午")
+	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
+	body := `<div class="tc_box"><img onmouseover="upMessage('08:00','08:30','4','1')"/><img onmouseover="upMessage('08:30','09:00','3','3')"/></div>`
+	slots, count, err := parseSlots(body, candidate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 || len(slots) != 1 || slots[0].Remain != 2 {
+	if count != 2 || len(slots) != 1 || slots[0].Remain != 3 || slots[0].Booked != 1 {
 		t.Fatalf("unexpected parse: count=%d slots=%+v", count, slots)
 	}
-	_, _, err = parseSlots(`<div>请重新登录</div>`, task, "2026/12/08", "上午")
+	_, _, err = parseSlots(`<div>请重新登录</div>`, candidate)
 	if !errors.Is(err, errSessionExpired) {
 		t.Fatalf("expected session expired, got %v", err)
+	}
+}
+
+func TestParseSlotsRejectsImpossibleCounters(t *testing.T) {
+	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
+	_, _, err := parseSlots(`<div class="tc_box"><img onmouseover="upMessage('08:30','09:00','3','5')"/></div>`, candidate)
+	if err == nil {
+		t.Fatal("upMessage(totalNum=3,num=5) must be unknown, not green")
 	}
 }
 
@@ -127,5 +135,41 @@ func TestParseSlotsTcBoxWithoutUpMsgIsUnknown(t *testing.T) {
 	_, _, err := parseSlots(`<div id="tc_box"></div>`, task, "2026/12/08", "上午")
 	if !errors.Is(err, errUnexpectedBody) {
 		t.Fatalf("expected ambiguous empty body to be unknown, got %v", err)
+	}
+}
+
+func TestParseLoadTimeListCall(t *testing.T) {
+	onclick := `loadTimeList(this,'苏州市华夏口腔医院','口腔颌面外科专家门诊','桑磊','上午','2026/12/19','0.0','0.0','15.0','院方说明,含逗号')`
+	got, err := parseLoadTimeListCall(onclick)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DoctorName != "桑磊" || got.WorkDate != "2026/12/19" || got.WorkType != "上午" || got.Remark != "院方说明,含逗号" {
+		t.Fatalf("unexpected candidate: %+v", got)
+	}
+}
+
+func TestParseSchedulePageExtractsActualButtons(t *testing.T) {
+	task := Task{HospName: "苏州市华夏口腔医院", DoctorName: "桑磊", DepartName: "口腔颌面外科专家门诊"}
+	body := `<table id="pipetable"><tr><th><div class="fontRed1">2026-12-19</div></th></tr>
+<tr class="trtr"><td>桑磊</td><td>口腔颌面外科专家门诊</td><td>上午</td>
+<td><input class="btnUnfull" onclick="loadTimeList(this,'苏州市华夏口腔医院','口腔颌面外科专家门诊','桑磊','上午','2026/12/19','0.0','0.0','15.0','')"/></td></tr>
+<tr class="trtr2"><td>下午</td><td><input class="btnUnfull" onclick="loadTimeList(this,'苏州市华夏口腔医院','口腔颌面外科专家门诊','桑磊','下午','2026/12/19','0.0','0.0','15.0','')"/></td></tr>
+</table><span>共 <span>1</span> 页</span>`
+	candidates, pages, err := parseSchedulePage(body, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages != 1 || len(candidates) != 2 || candidates[0].WorkDate != "2026/12/19" {
+		t.Fatalf("unexpected schedule candidates: pages=%d candidates=%+v", pages, candidates)
+	}
+}
+
+func TestValidateScheduleEndpoint(t *testing.T) {
+	if err := validate12320Endpoint(defaultScheduleEndpoint, "/hrs/load_doc_schedule"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validate12320Endpoint("http://evil.example/hrs/load_doc_schedule", "/hrs/load_doc_schedule"); err == nil {
+		t.Fatal("foreign endpoint must be rejected")
 	}
 }
