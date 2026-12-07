@@ -114,7 +114,7 @@ func TestIsLoopbackListenAddr(t *testing.T) {
 
 func TestValidateConfigRequiresExplicitHTTPOptIn(t *testing.T) {
 	cfg := defaultConfig()
-	cfg.Tasks = []Task{{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkTypes: []string{"上午"}}}
+	cfg.Tasks = []Task{{HospName: "医院", DepartName: "科室", DoctorName: "医生"}}
 	if err := validateConfig(cfg); err == nil {
 		t.Fatal("expected HTTP cookie transport to require explicit opt-in")
 	}
