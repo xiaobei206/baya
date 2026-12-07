@@ -65,11 +65,15 @@ func TestParseSlotsAvailabilityAndSessionExpiry(t *testing.T) {
 	}
 }
 
-func TestParseSlotsRejectsImpossibleCounters(t *testing.T) {
+func TestParseSlotsOnsiteOverbookingRemainsRed(t *testing.T) {
 	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
-	_, _, err := parseSlots(`<div class="tc_box"><img onmouseover="upMessage('08:30','09:00','3','5')"/></div>`, candidate)
-	if err == nil {
-		t.Fatal("upMessage(totalNum=3,num=5) must be unknown, not green")
+	body := `<div class="tc_box"><img onmouseover="upMessage('08:30','09:00','3','5')"/></div>`
+	slots, count, err := parseSlots(body, candidate)
+	if err != nil {
+		t.Fatalf("over-capacity booked count is red/full, not a parser failure: %v", err)
+	}
+	if count != 1 || len(slots) != 0 {
+		t.Fatalf("5/3 must not be classified as available: count=%d slots=%+v", count, slots)
 	}
 }
 
