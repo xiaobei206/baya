@@ -320,7 +320,7 @@ func TestQuietSchedulePauseAndQuarterHourly(t *testing.T) {
 	}
 	wait := plannedWait(cfg, night)
 	if wait < 5*time.Hour || wait > 7*time.Hour { t.Fatalf("pause should wait until morning, got %v", wait) }
-	cfg.QuietMode, cfg.QuietIntervalSec = "hourly", 3600
+	cfg.QuietMode, cfg.QuietIntervalSec = "hourly", 900
 	wait = plannedWait(cfg, night)
 	if wait < 14*time.Minute || wait > 16*time.Minute { t.Fatalf("night mode should wait about 15 minutes, got %v", wait) }
 }
