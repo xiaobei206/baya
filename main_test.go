@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -143,7 +145,7 @@ func TestDashboardShowsVersionAndUpdateSettings(t *testing.T) {
 		t.Fatalf("dashboard status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, expected := range []string{"v1.0.0", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
+	for _, expected := range []string{"v1.0.1", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("dashboard missing %q", expected)
 		}
@@ -307,7 +309,7 @@ func TestApplyDefaultsOpensWildcardPort12320(t *testing.T) {
 	if cfg.WebAddr != "0.0.0.0:12320" { t.Fatalf("expected wildcard port 12320, got %q", cfg.WebAddr) }
 }
 
-func TestQuietSchedulePauseAndHourly(t *testing.T) {
+func TestQuietSchedulePauseAndQuarterHourly(t *testing.T) {
 	loc := chinaLocation()
 	night := time.Date(2026, 12, 8, 1, 0, 0, 0, loc)
 	day := time.Date(2026, 12, 8, 12, 0, 0, 0, loc)
@@ -318,9 +320,9 @@ func TestQuietSchedulePauseAndHourly(t *testing.T) {
 	}
 	wait := plannedWait(cfg, night)
 	if wait < 5*time.Hour || wait > 7*time.Hour { t.Fatalf("pause should wait until morning, got %v", wait) }
-	cfg.QuietMode, cfg.QuietIntervalSec = "hourly", 3600
+	cfg.QuietMode, cfg.QuietIntervalSec = "hourly", 900
 	wait = plannedWait(cfg, night)
-	if wait < 59*time.Minute || wait > 61*time.Minute { t.Fatalf("hourly mode should wait about one hour, got %v", wait) }
+	if wait < 14*time.Minute || wait > 16*time.Minute { t.Fatalf("night mode should wait about 15 minutes, got %v", wait) }
 }
 
 func TestParseClockMinutes(t *testing.T) {
@@ -342,5 +344,60 @@ func TestFormatSlotsIncludesFullAndAvailableSlots(t *testing.T) {
 	got := formatSlots(slots)
 	for _, part := range []string{"08:00-08:30", "3/3", "09:30-10:00", "3/4", "有号"} {
 		if !strings.Contains(got, part) { t.Fatalf("report missing %q: %s", part, got) }
+	}
+}
+
+
+func TestFormatChinaTimeAlwaysUsesShanghai(t *testing.T) {
+	instant := time.Date(2026, 12, 8, 13, 55, 9, 0, time.UTC)
+	got := formatChinaTime(instant, "2006-01-02 15:04:05")
+	want := "2026-12-08 21:55:09"
+	if got != want {
+		t.Fatalf("formatChinaTime() = %q, want %q", got, want)
+	}
+}
+
+func TestLegacyHourlyConfigMigratesTo15MinutesAndPersists(t *testing.T) {
+	legacy := defaultConfig()
+	legacy.ConfigVersion = 0
+	legacy.QuietIntervalSec = 3600
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/config.json"
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.QuietIntervalSec != 900 {
+		t.Fatalf("legacy interval = %d, want 900", loaded.QuietIntervalSec)
+	}
+	if loaded.ConfigVersion != 1 {
+		t.Fatalf("config version = %d, want 1", loaded.ConfigVersion)
+	}
+
+	persisted, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Config
+	if err := json.Unmarshal(persisted, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.QuietIntervalSec != 900 || saved.ConfigVersion != 1 {
+		t.Fatalf("migration was not persisted: version=%d interval=%d", saved.ConfigVersion, saved.QuietIntervalSec)
+	}
+}
+
+func TestCustomNightIntervalSurvivesConfigMigration(t *testing.T) {
+	cfg := Config{QuietMode: "hourly", QuietIntervalSec: 1800}
+	applyDefaults(&cfg)
+	if cfg.QuietIntervalSec != 1800 {
+		t.Fatalf("custom interval = %d, want 1800", cfg.QuietIntervalSec)
 	}
 }

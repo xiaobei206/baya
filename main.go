@@ -45,6 +45,7 @@ var (
 )
 
 type Config struct {
+	ConfigVersion     int        `json:"config_version,omitempty"`
 	WebAddr           string     `json:"web_addr"`
 	Endpoint          string     `json:"endpoint"`
 	ScheduleEndpoint  string     `json:"schedule_endpoint"`
@@ -142,7 +143,8 @@ func defaultConfig() Config {
 		QuietMode:      "hourly",
 		QuietStart:     "23:00",
 		QuietEnd:       "07:00",
-		QuietIntervalSec: 3600,
+		QuietIntervalSec: 900,
+		ConfigVersion:    1,
 		AllowInsecureHTTP: true,
 		Tasks:          []Task{},
 		SMTP:           SMTPConfig{Host: "smtp.qq.com", Port: 465},
@@ -161,12 +163,20 @@ func loadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	// A missing version marks a legacy config so one-time migrations can be persisted.
+	cfg.ConfigVersion = 0
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("解析配置失败: %w", err)
 	}
+	needsMigration := cfg.ConfigVersion < 1
 	applyDefaults(&cfg)
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, err
+	}
+	if needsMigration {
+		if err := saveConfig(path, cfg); err != nil {
+			return Config{}, fmt.Errorf("保存配置迁移失败: %w", err)
+		}
 	}
 	return cfg, nil
 }
@@ -208,7 +218,15 @@ func applyDefaults(cfg *Config) {
 	if cfg.QuietMode == "" { cfg.QuietMode = "hourly" }
 	if cfg.QuietStart == "" { cfg.QuietStart = "23:00" }
 	if cfg.QuietEnd == "" { cfg.QuietEnd = "07:00" }
-	if cfg.QuietIntervalSec < 180 { cfg.QuietIntervalSec = 3600 }
+	if cfg.QuietIntervalSec < 180 { cfg.QuietIntervalSec = 900 }
+	if cfg.ConfigVersion < 1 {
+		// The previous release defaulted hourly mode to 60 minutes.
+		// Migrate that legacy default once; keep non-default custom intervals.
+		if cfg.QuietMode == "hourly" && cfg.QuietIntervalSec == 3600 {
+			cfg.QuietIntervalSec = 900
+		}
+		cfg.ConfigVersion = 1
+	}
 	if cfg.SMTP.Host == "" {
 		cfg.SMTP.Host = "smtp.qq.com"
 	}
@@ -311,7 +329,7 @@ func (a *App) addLog(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	// Never pass Cookie/cURL contents to this method.
 	log.Println(msg)
-	line := time.Now().Format("01-02 15:04:05") + " " + msg
+	line := formatChinaTime(time.Now(), "01-02 15:04:05") + " " + msg
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.logs = append(a.logs, line)
@@ -338,14 +356,14 @@ func (a *App) snapshot() Snapshot {
 		CookieSet:   strings.TrimSpace(a.cfg.Cookie) != "",
 	}
 	if !a.cookieUpdatedAt.IsZero() {
-		s.CookieTime = a.cookieUpdatedAt.Format("2006-01-02 15:04:05")
+		s.CookieTime = formatChinaTime(a.cookieUpdatedAt, "2006-01-02 15:04:05")
 		s.CookieAge = time.Since(a.cookieUpdatedAt).Truncate(time.Second).String()
 	} else {
 		s.CookieTime = "未知/旧配置"
 		s.CookieAge = "未知"
 	}
 	if !a.lastCheckAt.IsZero() {
-		s.LastCheck = a.lastCheckAt.Format("2006-01-02 15:04:05")
+		s.LastCheck = formatChinaTime(a.lastCheckAt, "2006-01-02 15:04:05")
 	} else {
 		s.LastCheck = "尚未巡检"
 	}
@@ -367,7 +385,7 @@ func (a *App) updateCookie(raw string) error {
 	a.mu.RUnlock()
 	newTime := time.Now()
 	cfgCopy.Cookie = cookie
-	cfgCopy.CookieUpdated = newTime.Format(time.RFC3339)
+	cfgCopy.CookieUpdated = newTime.In(chinaLocation()).Format(time.RFC3339)
 	if err := validateConfig(cfgCopy); err != nil {
 		return err
 	}
@@ -473,6 +491,12 @@ func chinaLocation() *time.Location {
 		return loc
 	}
 	return time.FixedZone("Asia/Shanghai", 8*60*60)
+}
+
+// formatChinaTime keeps dashboard and log timestamps independent of the
+// host's time.Local configuration (BusyBox / OpenWrt may expose TZ differently).
+func formatChinaTime(value time.Time, layout string) string {
+	return value.In(chinaLocation()).Format(layout)
 }
 
 type ScheduleCandidate struct {
@@ -1476,7 +1500,7 @@ textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical;paddi
 <div><label>夜间巡检间隔（分钟）</label><input type="number" min="3" max="1440" name="quiet_interval_minutes" value="{{.QuietIntervalMinutes}}"></div>
 <div><label>请求间隔</label><input type="text" value="1.2 秒（默认）" disabled></div>
 </div>
-<p class="muted">默认：白天随机 5–7 分钟；23:00–07:00 每小时一次。夜间暂停模式会在结束时间自动恢复。手动巡检不受夜间计划影响。</p>
+<p class="muted">默认：白天随机 5–7 分钟；23:00–07:00 每 15 分钟一次。夜间暂停模式会在结束时间自动恢复。手动巡检不受夜间计划影响。</p>
 <button type="submit">保存巡检计划</button>
 </form>
 </div>
@@ -1533,11 +1557,11 @@ func (a *App) webHandler() (http.Handler, error) {
 		if len(cfg.Tasks) > 0 { task = cfg.Tasks[0] }
 		cookieUpdated, cookieAge := "未知/旧配置", "未知"
 		if !cookieTime.IsZero() {
-			cookieUpdated = cookieTime.Format("2006-01-02 15:04:05")
+			cookieUpdated = formatChinaTime(cookieTime, "2006-01-02 15:04:05")
 			cookieAge = time.Since(cookieTime).Truncate(time.Second).String()
 		}
 		lastCheckText := "尚未巡检"
-		if !lastCheck.IsZero() { lastCheckText = lastCheck.Format("2006-01-02 15:04:05") }
+		if !lastCheck.IsZero() { lastCheckText = formatChinaTime(lastCheck, "2006-01-02 15:04:05") }
 		data := dashboardData{
 			Version: appVersion, Paused: paused, Status: status, CookieSet: strings.TrimSpace(cfg.Cookie) != "",
 			CookieTime: cookieUpdated, CookieAge: cookieAge, LastCheck: lastCheckText, LastSummary: lastSummary, Message: message,
