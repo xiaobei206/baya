@@ -145,7 +145,7 @@ func TestDashboardShowsVersionAndUpdateSettings(t *testing.T) {
 		t.Fatalf("dashboard status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, expected := range []string{"v1.0.0", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
+	for _, expected := range []string{"v1.0.1", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("dashboard missing %q", expected)
 		}
