@@ -1,6 +1,6 @@
-# baya v1.0.0 — 苏州 12320 号源雷达
+# baya v1.0.1 — 苏州 12320 号源雷达
 
-Go 编写的 12320 排班查询和邮件提醒工具。程序版本统一使用语义版本号（当前 **1.0.0**），网页右上角显示版本，并可从“设置”中检查和安装更新。
+Go 编写的 12320 排班查询和邮件提醒工具。程序版本统一使用语义版本号（当前 **1.0.1**），网页右上角显示版本，并可从“设置”中检查和安装更新。
 
 ## 面板
 
@@ -9,7 +9,7 @@ Go 编写的 12320 排班查询和邮件提醒工具。程序版本统一使用�
 - **排班查询**：填写医院、科室、医生，点击立即巡检，显示所有查到的时段，包括已满时段。
 - **Cookie**：粘贴 Cookie 请求头或 Chrome Copy as cURL，凭证仅保存在本机配置。
 - **邮件**：配置 QQ 邮箱和 SMTP 授权码；手动巡检发送完整报告，自动巡检仅提醒新开放时段。
-- **巡检频次**：设置白天轮询间隔、夜间时间窗口和夜间模式。
+- **巡检频次**：默认白天 5–7 分钟随机一次，23:00–07:00 夜间每 15 分钟一次；可在设置中调整。
 - **设置 → 检查更新**：查询 GitHub 最新语义版本；发现新版本后自动下载当前平台程序，核对 SHA256SUMS.txt，校验系统/CPU 架构，备份旧程序后替换并重启。
 - **设置 → 上传更新**：上传从 GitHub Release 下载的当前设备程序文件。N1 使用 baya-linux-arm64；Windows x64 使用 baya-windows-amd64.exe。程序会检查文件格式和架构，不接受错误平台的文件。
 
@@ -28,10 +28,17 @@ sh /tmp/baya-install-n1.sh
 
 ## 发布与测试
 
-程序版本在 update.go 的 appVersion 常量中统一维护。GitHub Actions 按 v1.0.0 这样的语义版本命名 Release，构建 Windows x64 和 Linux ARM64 文件，并生成 SHA256 校验清单。当前 GitHub Actions 若不允许创建新 Release，会更新现有 Release 的资产作为兼容回退；要创建全新版本 Release，可在仓库 Actions Secrets 中添加有 Release 创建权限的 BAYA_RELEASE_TOKEN。
+程序版本在 update.go 的 appVersion 常量中统一维护。GitHub Actions 按 v1.0.1 这样的语义版本命名 Release，构建 Windows x64 和 Linux ARM64 文件，并生成 SHA256 校验清单。当前 GitHub Actions 若不允许创建新 Release，会更新现有 Release 的资产作为兼容回退；要创建全新版本 Release，可在仓库 Actions Secrets 中添加有 Release 创建权限的 BAYA_RELEASE_TOKEN。
 
 本地检查：gofmt -w .、go test -race ./...、go vet ./...、go build ./...
 
 ## 网络与安全
 
 12320 当前接口使用 HTTP，Cookie 传输不加密。面板监听所有网卡且没有登录认证，请仅在可信的家庭/办公网络使用，不要映射到公网。本程序只读排班并提醒，不会自动挂号。
+
+
+## v1.0.1
+
+- 夜间默认巡检间隔调整为 15 分钟，白天仍为 5–7 分钟。
+- 首次升级旧配置时，将原先默认的 60 分钟夜间间隔迁移为 15 分钟，并写回配置；用户设置的其他间隔保留。
+- 面板、Cookie 更新时间和运行日志统一按 Asia/Shanghai 显示，避免依赖 N1 的 `time.Local`。
