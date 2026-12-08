@@ -221,7 +221,7 @@ func applyDefaults(cfg *Config) {
 	if cfg.QuietIntervalSec < 180 { cfg.QuietIntervalSec = 900 }
 	if cfg.ConfigVersion < 1 {
 		// The previous release defaulted hourly mode to 60 minutes.
-		// Migrate that legacy default once; keep explicit custom intervals.
+		// Migrate that legacy default once; keep non-default custom intervals.
 		if cfg.QuietMode == "hourly" && cfg.QuietIntervalSec == 3600 {
 			cfg.QuietIntervalSec = 900
 		}
@@ -1500,7 +1500,7 @@ textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical;paddi
 <div><label>夜间巡检间隔（分钟）</label><input type="number" min="3" max="1440" name="quiet_interval_minutes" value="{{.QuietIntervalMinutes}}"></div>
 <div><label>请求间隔</label><input type="text" value="1.2 秒（默认）" disabled></div>
 </div>
-<p class="muted">默认：白天随机 5–7 分钟；23:00–07:00 每小时一次。夜间暂停模式会在结束时间自动恢复。手动巡检不受夜间计划影响。</p>
+<p class="muted">默认：白天随机 5–7 分钟；23:00–07:00 每 15 分钟一次。夜间暂停模式会在结束时间自动恢复。手动巡检不受夜间计划影响。</p>
 <button type="submit">保存巡检计划</button>
 </form>
 </div>
