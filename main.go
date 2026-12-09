@@ -43,6 +43,9 @@ var (
 	errUnexpectedBody = errors.New("响应结构无法识别；本轮结果作废，不按无号处理")
 	curlHeaderRE      = regexp.MustCompile(`(?is)(?:-H|--header)\s+(?:"([^"]*)"|'([^']*)'|([^\s]+))`)
 	curlCookieRE      = regexp.MustCompile(`(?is)(?:-b|--cookie)\s+(?:"([^"]*)"|'([^']*)'|([^\s]+))`)
+	htmlScriptStyleRE = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>`)
+	htmlCommentRE     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	htmlTagRE         = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
 type Config struct {
@@ -100,6 +103,7 @@ type AvailableSlot struct {
 	Total      int
 	Remain     int
 	Available  bool
+	Status     string
 }
 
 type Snapshot struct {
@@ -850,10 +854,16 @@ func parseSlots(body string, candidate ScheduleCandidate) ([]AvailableSlot, int,
 		return nil, 0, errSessionExpired
 	}
 	if !strings.Contains(body, "tc_box") {
+		if slots, count, ok := websiteNoticeSlot(body, candidate); ok {
+			return slots, count, nil
+		}
 		return nil, 0, errUnexpectedBody
 	}
 	matches := upMessageRE.FindAllStringSubmatch(body, -1)
 	if len(matches) == 0 {
+		if slots, count, ok := websiteNoticeSlot(body, candidate); ok {
+			return slots, count, nil
+		}
 		return nil, 0, errUnexpectedBody
 	}
 	slots := make([]AvailableSlot, 0, len(matches))
@@ -1127,6 +1137,26 @@ func countAvailable(slots []AvailableSlot) int {
 	return count
 }
 
+func countAppointmentSlots(slots []AvailableSlot) int {
+	count := 0
+	for _, slot := range slots {
+		if slot.Status == "" {
+			count++
+		}
+	}
+	return count
+}
+
+func countWebsiteNotices(slots []AvailableSlot) int {
+	count := 0
+	for _, slot := range slots {
+		if slot.Status != "" {
+			count++
+		}
+	}
+	return count
+}
+
 func availableMailSubject(slot AvailableSlot) string {
 	return fmt.Sprintf("[12320%s有号]%s %s %s %s-%s", slot.DoctorName, slot.HospName, slot.DepartName, slot.WorkDate, slot.StartTime, slot.EndTime)
 }
@@ -1273,7 +1303,10 @@ func (a *App) monitor(ctx context.Context) {
 			knownCandidates = knownCandidatesNow
 			baselineSet = true
 			allSlots := sortedSlots(current)
-			summary := fmt.Sprintf("已完成 %d 次接口请求，查询到 %d 个时段，可预约 %d 个", scanned, len(allSlots), availableCount)
+			summary := fmt.Sprintf("已完成 %d 次接口请求，查询到 %d 个时段，可预约 %d 个", scanned, countAppointmentSlots(allSlots), availableCount)
+			if noticeCount := countWebsiteNotices(allSlots); noticeCount > 0 {
+				summary += fmt.Sprintf("；另有 %d 条网站提示", noticeCount)
+			}
 			if len(warnings) > 0 {
 				summary += fmt.Sprintf("；另有 %d 个时段未核实，已跳过", len(warnings))
 			}
@@ -1331,13 +1364,17 @@ func (a *App) monitor(ctx context.Context) {
 func formatSlots(slots []AvailableSlot) string {
 	var b strings.Builder
 	slots = sortedSlotSlice(slots)
-	fmt.Fprintf(&b, "苏州 12320 排班巡检结果\n共查询到 %d 个时段，可预约 %d 个。\n\n", len(slots), countAvailable(slots))
+	fmt.Fprintf(&b, "苏州 12320 排班巡检结果\n共查询到 %d 个时段，可预约 %d 个。\n\n", countAppointmentSlots(slots), countAvailable(slots))
 	for _, slot := range slots {
+		if slot.Status != "" {
+			fmt.Fprintf(&b, "%s %s  %s\n", slot.WorkDate, slot.WorkType, slot.Status)
+			continue
+		}
 		state := "已满"
 		if slot.Available { state = fmt.Sprintf("有号（余 %d）", slot.Remain) }
 		fmt.Fprintf(&b, "%s %s %s-%s  %d/%d  %s\n", slot.WorkDate, slot.WorkType, slot.StartTime, slot.EndTime, slot.Booked, slot.Total, state)
 	}
-	if len(slots) == 0 { b.WriteString("没有查询到可展示的时段，可能未来所选日期无排班。\n") }
+	if countAppointmentSlots(slots) == 0 { b.WriteString("没有查询到可展示的预约时段。\n") }
 	if len(slots) > 0 {
 		fmt.Fprintf(&b, "\n医院：%s\n科室：%s\n医生：%s\n", slots[0].HospName, slots[0].DepartName, slots[0].DoctorName)
 	}
@@ -1577,7 +1614,10 @@ func (a *App) runManualCheck(values url.Values) string {
 
 	slots := sortedSlots(current)
 	available := countAvailable(slots)
-	summary := fmt.Sprintf("手动巡检完成：%d 次接口请求，查询到 %d 个时段，其中可预约 %d 个", requestCount, len(slots), available)
+	summary := fmt.Sprintf("手动巡检完成：%d 次接口请求，查询到 %d 个时段，其中可预约 %d 个", requestCount, countAppointmentSlots(slots), available)
+	if noticeCount := countWebsiteNotices(slots); noticeCount > 0 {
+		summary += fmt.Sprintf("；另有 %d 条网站提示", noticeCount)
+	}
 	status := "手动巡检完成"
 	if len(warnings) > 0 {
 		summary += fmt.Sprintf("；另有 %d 个时段未核实，已跳过", len(warnings))
@@ -1670,7 +1710,7 @@ textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical;paddi
 {{if .Slots}}
 <div class="muted">共 {{.SlotCount}} 个时段，可预约 {{.AvailableCount}} 个。红色为已满，绿色为有号。</div>
 <div class="tablewrap"><table><thead><tr><th>日期</th><th>时段</th><th>时间</th><th>已约/总号</th><th>结果</th></tr></thead><tbody>
-{{range .Slots}}<tr><td>{{.WorkDate}}</td><td>{{.WorkType}}</td><td>{{.StartTime}}–{{.EndTime}}</td><td>{{.Booked}}/{{.Total}}</td><td>{{if .Available}}<span class="available">有号 · 余 {{.Remain}}</span>{{else}}<span class="full">已满</span>{{end}}</td></tr>{{end}}
+{{range .Slots}}<tr><td>{{.WorkDate}}</td><td>{{.WorkType}}</td>{{if .Status}}<td colspan="3">{{.Status}}</td>{{else}}<td>{{.StartTime}}–{{.EndTime}}</td><td>{{.Booked}}/{{.Total}}</td><td>{{if .Available}}<span class="available">有号 · 余 {{.Remain}}</span>{{else}}<span class="full">已满</span>{{end}}</td>{{end}}</tr>{{end}}
 </tbody></table></div>
 {{else}}<p class="muted">暂无查询结果。填写上方信息并点击“立即巡检”。如果医生未来扫描范围没有排班，结果表为空。</p>{{end}}
 </div>
@@ -1790,7 +1830,7 @@ func (a *App) webHandler() (http.Handler, error) {
 			Version: appVersion, Paused: paused, Status: status, CookieSet: strings.TrimSpace(cfg.Cookie) != "",
 			CookieTime: cookieUpdated, CookieAge: cookieAge, LastCheck: lastCheckText, LastSummary: lastSummary, Message: message,
 			Hospital: task.HospName, Department: task.DepartName, Doctor: task.DoctorName,
-			Slots: slots, SlotCount: len(slots), AvailableCount: countAvailable(slots),
+			Slots: slots, SlotCount: countAppointmentSlots(slots), AvailableCount: countAvailable(slots),
 			SMTPFrom: cfg.SMTP.Username, SMTPTo: strings.Join(cfg.SMTP.To, ", "),
 			MailSaved: cfg.SMTP.Enabled && cfg.SMTP.Username != "" && cfg.SMTP.AuthCode != "" && len(cfg.SMTP.To) > 0,
 			DayMinMinutes: cfg.IntervalMinSec/60, DayMaxMinutes: cfg.IntervalMaxSec/60, DaysAhead: cfg.DaysAhead,

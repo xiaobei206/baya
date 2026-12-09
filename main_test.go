@@ -72,11 +72,45 @@ func TestParseSlotsAvailabilityAndSessionExpiry(t *testing.T) {
 	}
 }
 
+func TestParseSlotsDisplaysGenericVisibleTextWithoutStatusKeywords(t *testing.T) {
+	candidate := ScheduleCandidate{
+		HospName: "医院", DepartName: "科室", DoctorName: "医生",
+		WorkDate: "2026/12/12", WorkType: "下午",
+	}
+	cases := []string{
+		"此排班已停诊",
+		"医生临时调整，开放时间请留意后续通知",
+		"当前预约规则已更新，请查看医院公告",
+	}
+	for _, message := range cases {
+		body := `<html><head><base href="/hrs/"><script>var hidden = "script text";</script><style>.x{color:red}</style></head><body><table><tr><td>` + message + `</td></tr></table></body></html>`
+		slots, count, err := parseSlots(body, candidate)
+		if err != nil {
+			t.Fatalf("visible message %q should be displayed generically: %v", message, err)
+		}
+		if count != 1 || len(slots) != 1 {
+			t.Fatalf("expected one notice row for %q, got count=%d slots=%+v", message, count, slots)
+		}
+		if !strings.Contains(slots[0].Status, message) {
+			t.Fatalf("notice must preserve arbitrary visible text %q, got %q", message, slots[0].Status)
+		}
+		if strings.Contains(slots[0].Status, "script text") || strings.Contains(slots[0].Status, "color:red") {
+			t.Fatalf("scripts/styles must not be shown as visible text: %q", slots[0].Status)
+		}
+	}
+	report := formatSlots([]AvailableSlot{{
+		WorkDate: candidate.WorkDate, WorkType: candidate.WorkType, Status: "网站提示：此排班已停诊",
+	}})
+	if !strings.Contains(report, "2026/12/12 下午  网站提示：此排班已停诊") {
+		t.Fatalf("manual report should include visible server text, got %q", report)
+	}
+}
+
 func TestRunRoundSkipsUnknownSlotResponseAndContinues(t *testing.T) {
 	today := time.Now().In(chinaLocation())
 	date1 := today.AddDate(0, 0, 1).Format("2006/01/02")
 	date2 := today.AddDate(0, 0, 3).Format("2006/01/02")
-	stopBody := `<table class="tableB"><tbody><tr><td colspan="2"><font color="red">此排班已停诊</font></td></tr></tbody></table>`
+	stopBody := `<html><head><script>var hiddenState = "not visible";</script><style>.hidden{display:none}</style></head><body><!-- no visible text --></body></html>`
 	scheduleBody := strings.ReplaceAll(`<table id="pipetable">
 <tr><td><input onclick="loadTimeList(this,'测试医院','测试科室','测试医生','下午','DATE1','0.0','0.0','15.0','')"/></td></tr>
 <tr><td><input onclick="loadTimeList(this,'测试医院','测试科室','测试医生','下午','DATE2','0.0','0.0','15.0','')"/></td></tr>
@@ -124,8 +158,8 @@ func TestRunRoundSkipsUnknownSlotResponseAndContinues(t *testing.T) {
 	if warnings[0].Candidate.WorkDate != date1 || warnings[0].Candidate.WorkType != "下午" {
 		t.Fatalf("warning should identify the skipped candidate: %+v", warnings[0])
 	}
-	if !strings.Contains(warnings[0].Response, "此排班已停诊") || warnings[0].Response != stopBody {
-		t.Fatalf("expected original stop response in warning, got %q", warnings[0].Response)
+	if warnings[0].Response != stopBody {
+		t.Fatalf("expected original unknown response in warning, got %q", warnings[0].Response)
 	}
 	if len(slots) != 1 {
 		t.Fatalf("valid later date should still be collected: %+v", slots)
