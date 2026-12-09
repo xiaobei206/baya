@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	appVersion = "1.0.1"
+	appVersion = "1.0.2"
 	githubRepo = "xiaobei206/baya"
 	maxUpdateBytes int64 = 128 << 20
 )
