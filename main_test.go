@@ -464,3 +464,26 @@ func TestLegacyV1ConfigWithoutJitterMigratesToV2(t *testing.T) {
 		t.Fatalf("legacy config migrated to version=%d jitter=%d; want version=2 jitter=150", cfg.ConfigVersion, cfg.QuietJitterSec)
 	}
 }
+
+
+func TestUpdatePendingPageAutoRefreshesAndEscapesMessage(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeUpdatePendingPage(rec, "正在更新 <v1.0.2>")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pending page status = %d", rec.Code)
+	}
+	if rec.Header().Get("Refresh") != "6; url=/" {
+		t.Fatalf("Refresh header = %q, want automatic return to panel", rec.Header().Get("Refresh"))
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "content=\"6;url=/\"") || !strings.Contains(body, "&lt;v1.0.2&gt;") {
+		t.Fatalf("pending page missing auto-refresh or escaped message: %s", body)
+	}
+}
+
+func TestCurlUpdateFallbackRejectsNonHTTPSURL(t *testing.T) {
+	_, err := downloadURLWithCurl("http://127.0.0.1:1/file", "", "baya-test", 1024)
+	if err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected non-HTTPS URL to be rejected before curl, got %v", err)
+	}
+}
