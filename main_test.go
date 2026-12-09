@@ -4,8 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -145,7 +146,7 @@ func TestDashboardShowsVersionAndUpdateSettings(t *testing.T) {
 		t.Fatalf("dashboard status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, expected := range []string{"v1.0.1", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
+	for _, expected := range []string{"v1.0.2", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("dashboard missing %q", expected)
 		}
@@ -377,8 +378,8 @@ func TestLegacyHourlyConfigMigratesTo15MinutesAndPersists(t *testing.T) {
 	if loaded.QuietIntervalSec != 900 {
 		t.Fatalf("legacy interval = %d, want 900", loaded.QuietIntervalSec)
 	}
-	if loaded.ConfigVersion != 1 {
-		t.Fatalf("config version = %d, want 1", loaded.ConfigVersion)
+	if loaded.ConfigVersion != 2 {
+		t.Fatalf("config version = %d, want 2", loaded.ConfigVersion)
 	}
 
 	persisted, err := os.ReadFile(path)
@@ -389,8 +390,8 @@ func TestLegacyHourlyConfigMigratesTo15MinutesAndPersists(t *testing.T) {
 	if err := json.Unmarshal(persisted, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.QuietIntervalSec != 900 || saved.ConfigVersion != 1 {
-		t.Fatalf("migration was not persisted: version=%d interval=%d", saved.ConfigVersion, saved.QuietIntervalSec)
+	if saved.QuietIntervalSec != 900 || saved.ConfigVersion != 2 || saved.QuietJitterSec != 150 {
+		t.Fatalf("migration was not persisted: version=%d interval=%d jitter=%d", saved.ConfigVersion, saved.QuietIntervalSec, saved.QuietJitterSec)
 	}
 }
 
@@ -399,5 +400,67 @@ func TestCustomNightIntervalSurvivesConfigMigration(t *testing.T) {
 	applyDefaults(&cfg)
 	if cfg.QuietIntervalSec != 1800 {
 		t.Fatalf("custom interval = %d, want 1800", cfg.QuietIntervalSec)
+	}
+}
+
+
+func TestNightIntervalJitterUsesConfiguredRange(t *testing.T) {
+	now := time.Date(2026, 12, 9, 1, 0, 0, 0, chinaLocation())
+	cfg := defaultConfig()
+	cfg.QuietMode = "hourly"
+	cfg.QuietIntervalSec = 15 * 60
+	cfg.QuietJitterSec = 150
+
+	for i := 0; i < 500; i++ {
+		got := plannedWait(cfg, now)
+		if got < 12*time.Minute+30*time.Second || got > 17*time.Minute+30*time.Second {
+			t.Fatalf("night interval %v is outside 12.5–17.5 minutes", got)
+		}
+	}
+
+	cfg.QuietJitterSec = 0
+	if got := plannedWait(cfg, now); got != 15*time.Minute {
+		t.Fatalf("zero jitter should remain fixed at 15 minutes, got %v", got)
+	}
+}
+
+func TestUpdateScheduleSavesJitterOption(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	cfg := defaultConfig()
+	if err := saveConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	app := newApp(path, cfg)
+	values := url.Values{
+		"day_min_minutes": {"5"},
+		"day_max_minutes": {"7"},
+		"days_ahead": {"14"},
+		"quiet_mode": {"hourly"},
+		"quiet_start": {"23:00"},
+		"quiet_end": {"07:00"},
+		"quiet_interval_minutes": {"15"},
+		"quiet_jitter_sec": {"150"},
+	}
+	if err := app.updateSchedule(values); err != nil {
+		t.Fatal(err)
+	}
+	got := app.currentConfig()
+	if got.QuietIntervalSec != 900 || got.QuietJitterSec != 150 {
+		t.Fatalf("saved night settings = interval %d jitter %d; want 900/150", got.QuietIntervalSec, got.QuietJitterSec)
+	}
+}
+
+func TestLegacyV1ConfigWithoutJitterMigratesToV2(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	legacyJSON := `{"config_version":1,"web_addr":"0.0.0.0:12320","endpoint":"http://www.jssz12320.cn/hrs/register_loadTimeList","schedule_endpoint":"http://www.jssz12320.cn/hrs/load_doc_schedule","allow_insecure_http":true,"cookie":"","interval_min_sec":300,"interval_max_sec":420,"request_gap_ms":1200,"days_ahead":14,"quiet_mode":"hourly","quiet_start":"23:00","quiet_end":"07:00","quiet_interval_sec":900,"tasks":[],"smtp":{"host":"smtp.qq.com","port":465}}`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConfigVersion != 2 || cfg.QuietJitterSec != 150 {
+		t.Fatalf("legacy config migrated to version=%d jitter=%d; want version=2 jitter=150", cfg.ConfigVersion, cfg.QuietJitterSec)
 	}
 }
