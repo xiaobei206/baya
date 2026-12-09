@@ -60,6 +60,7 @@ type Config struct {
 	QuietStart        string     `json:"quiet_start"`
 	QuietEnd          string     `json:"quiet_end"`
 	QuietIntervalSec  int        `json:"quiet_interval_sec"`
+	QuietJitterSec    int        `json:"quiet_jitter_sec"`
 	Tasks             []Task     `json:"tasks"`
 	SMTP              SMTPConfig `json:"smtp"`
 	BarkURL           string     `json:"bark_url"`
@@ -144,7 +145,8 @@ func defaultConfig() Config {
 		QuietStart:     "23:00",
 		QuietEnd:       "07:00",
 		QuietIntervalSec: 900,
-		ConfigVersion:    1,
+		QuietJitterSec:   150,
+		ConfigVersion:    2,
 		AllowInsecureHTTP: true,
 		Tasks:          []Task{},
 		SMTP:           SMTPConfig{Host: "smtp.qq.com", Port: 465},
@@ -168,7 +170,7 @@ func loadConfig(path string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("解析配置失败: %w", err)
 	}
-	needsMigration := cfg.ConfigVersion < 1
+	needsMigration := cfg.ConfigVersion < 2
 	applyDefaults(&cfg)
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, err
@@ -220,12 +222,17 @@ func applyDefaults(cfg *Config) {
 	if cfg.QuietEnd == "" { cfg.QuietEnd = "07:00" }
 	if cfg.QuietIntervalSec < 180 { cfg.QuietIntervalSec = 900 }
 	if cfg.ConfigVersion < 1 {
-		// The previous release defaulted hourly mode to 60 minutes.
-		// Migrate that legacy default once; keep non-default custom intervals.
+		// Migrate unversioned legacy configs from the original hourly default.
 		if cfg.QuietMode == "hourly" && cfg.QuietIntervalSec == 3600 {
 			cfg.QuietIntervalSec = 900
 		}
 		cfg.ConfigVersion = 1
+	}
+	if cfg.ConfigVersion < 2 {
+		// Version 2 adds configurable random jitter around the night interval.
+		// QuietJitterSec is initialized from defaults, so legacy configs without
+		// the field receive ±150 seconds while explicit zero remains fixed.
+		cfg.ConfigVersion = 2
 	}
 	if cfg.SMTP.Host == "" {
 		cfg.SMTP.Host = "smtp.qq.com"
@@ -266,6 +273,9 @@ func validateConfig(cfg Config) error {
 	if _, err := parseClockMinutes(cfg.QuietStart); err != nil { return fmt.Errorf("quiet_start 无效：%w", err) }
 	if _, err := parseClockMinutes(cfg.QuietEnd); err != nil { return fmt.Errorf("quiet_end 无效：%w", err) }
 	if cfg.QuietIntervalSec < 180 || cfg.QuietIntervalSec > 86400 { return errors.New("quiet_interval_sec 必须在 180 到 86400 秒之间") }
+	if cfg.QuietJitterSec < 0 || cfg.QuietJitterSec > 600 {
+		return errors.New("quiet_jitter_sec 必须在 0 到 600 秒之间")
+	}
 	for i, task := range cfg.Tasks {
 		if strings.TrimSpace(task.HospName) == "" || strings.TrimSpace(task.DepartName) == "" || strings.TrimSpace(task.DoctorName) == "" {
 			return fmt.Errorf("tasks[%d] 缺少医院、科室或医生名称", i)
@@ -914,6 +924,36 @@ func nextQuietBoundary(now time.Time, start, end string) (time.Time, bool) {
 	return candidate, true
 }
 
+func randomizedIntervalSeconds(baseSeconds, jitterSeconds, minimumSeconds, maximumSeconds int) int {
+	if minimumSeconds < 1 {
+		minimumSeconds = 1
+	}
+	if maximumSeconds < minimumSeconds {
+		maximumSeconds = minimumSeconds
+	}
+	if baseSeconds < minimumSeconds {
+		baseSeconds = minimumSeconds
+	}
+	if baseSeconds > maximumSeconds {
+		baseSeconds = maximumSeconds
+	}
+	if jitterSeconds < 0 {
+		jitterSeconds = 0
+	}
+	minimum := baseSeconds - jitterSeconds
+	if minimum < minimumSeconds {
+		minimum = minimumSeconds
+	}
+	maximum := baseSeconds + jitterSeconds
+	if maximum > maximumSeconds {
+		maximum = maximumSeconds
+	}
+	if maximum <= minimum {
+		return minimum
+	}
+	return minimum + rand.Intn(maximum-minimum+1)
+}
+
 func plannedWait(cfg Config, now time.Time) time.Duration {
 	seconds := cfg.IntervalMinSec
 	if seconds < 180 { seconds = 300 }
@@ -931,7 +971,8 @@ func plannedWait(cfg Config, now time.Time) time.Duration {
 			return wait
 		}
 		if cfg.QuietMode == "hourly" && cfg.QuietIntervalSec >= 180 {
-			wait = time.Duration(cfg.QuietIntervalSec) * time.Second
+			seconds = randomizedIntervalSeconds(cfg.QuietIntervalSec, cfg.QuietJitterSec, 180, 86400)
+			wait = time.Duration(seconds) * time.Second
 		}
 	}
 	if hasBoundary {
@@ -1304,12 +1345,19 @@ func (a *App) updateSchedule(values url.Values) error {
 		if err != nil { return errors.New("白天最大间隔请填写分钟数") }
 		quietMinutes, err := strconv.Atoi(values.Get("quiet_interval_minutes"))
 		if err != nil { return errors.New("夜间间隔请填写分钟数") }
+		quietJitterSeconds := cfg.QuietJitterSec
+		if raw := strings.TrimSpace(values.Get("quiet_jitter_sec")); raw != "" {
+			quietJitterSeconds, err = strconv.Atoi(raw)
+			if err != nil { return errors.New("夜间随机浮动范围无效") }
+		}
 		days, err := strconv.Atoi(values.Get("days_ahead"))
 		if err != nil { return errors.New("扫描天数必须是数字") }
 		if minMinutes < 3 || maxMinutes < minMinutes || maxMinutes > 1440 { return errors.New("白天间隔需至少 3 分钟，最大间隔不得小于最小间隔且不超过 1440 分钟") }
 		if quietMinutes < 3 || quietMinutes > 1440 { return errors.New("夜间间隔需在 3 到 1440 分钟之间") }
+		if quietJitterSeconds < 0 || quietJitterSeconds > 600 { return errors.New("夜间随机浮动范围需在固定间隔至 ±10 分钟之间") }
 		cfg.IntervalMinSec, cfg.IntervalMaxSec = minMinutes*60, maxMinutes*60
 		cfg.QuietIntervalSec = quietMinutes*60
+		cfg.QuietJitterSec = quietJitterSeconds
 		cfg.QuietMode = values.Get("quiet_mode")
 		cfg.QuietStart = strings.TrimSpace(values.Get("quiet_start"))
 		cfg.QuietEnd = strings.TrimSpace(values.Get("quiet_end"))
@@ -1498,9 +1546,16 @@ textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical;paddi
 <div><label>夜间开始</label><input type="time" name="quiet_start" value="{{.QuietStart}}"></div>
 <div><label>夜间结束</label><input type="time" name="quiet_end" value="{{.QuietEnd}}"></div>
 <div><label>夜间巡检间隔（分钟）</label><input type="number" min="3" max="1440" name="quiet_interval_minutes" value="{{.QuietIntervalMinutes}}"></div>
+<div><label>夜间随机浮动范围</label><select name="quiet_jitter_sec">
+<option value="0" {{if eq .QuietJitterSec 0}}selected{{end}}>固定间隔（不随机）</option>
+<option value="60" {{if eq .QuietJitterSec 60}}selected{{end}}>±1 分钟（总范围 2 分钟）</option>
+<option value="150" {{if eq .QuietJitterSec 150}}selected{{end}}>±2.5 分钟（总范围 5 分钟）</option>
+<option value="300" {{if eq .QuietJitterSec 300}}selected{{end}}>±5 分钟（总范围 10 分钟）</option>
+<option value="600" {{if eq .QuietJitterSec 600}}selected{{end}}>±10 分钟（总范围 20 分钟）</option>
+</select></div>
 <div><label>请求间隔</label><input type="text" value="1.2 秒（默认）" disabled></div>
 </div>
-<p class="muted">默认：白天随机 5–7 分钟；23:00–07:00 每 15 分钟一次。夜间暂停模式会在结束时间自动恢复。手动巡检不受夜间计划影响。</p>
+<p class="muted">白天继续随机 5–7 分钟；夜间按所选基准间隔随机浮动。例如 15 分钟 + ±2.5 分钟，即每轮等待 12.5–17.5 分钟。夜间暂停模式会在结束时间自动恢复。</p>
 <button type="submit">保存巡检计划</button>
 </form>
 </div>
@@ -1535,6 +1590,7 @@ type dashboardData struct {
 	QuietStart string
 	QuietEnd string
 	QuietIntervalMinutes int
+	QuietJitterSec int
 	LogsText string
 }
 
@@ -1571,6 +1627,7 @@ func (a *App) webHandler() (http.Handler, error) {
 			MailSaved: cfg.SMTP.Enabled && cfg.SMTP.Username != "" && cfg.SMTP.AuthCode != "" && len(cfg.SMTP.To) > 0,
 			DayMinMinutes: cfg.IntervalMinSec/60, DayMaxMinutes: cfg.IntervalMaxSec/60, DaysAhead: cfg.DaysAhead,
 			QuietMode: cfg.QuietMode, QuietStart: cfg.QuietStart, QuietEnd: cfg.QuietEnd, QuietIntervalMinutes: cfg.QuietIntervalSec/60,
+			QuietJitterSec: cfg.QuietJitterSec,
 			LogsText: strings.Join(logs, "\n"),
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

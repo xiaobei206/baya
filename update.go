@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"html"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -22,7 +24,7 @@ import (
 )
 
 const (
-	appVersion = "1.0.1"
+	appVersion = "1.0.2"
 	githubRepo = "xiaobei206/baya"
 	maxUpdateBytes int64 = 128 << 20
 )
@@ -111,27 +113,10 @@ func updateHTTPClient() *http.Client {
 
 func fetchLatestRelease() (githubReleaseInfo, error) {
 	var release githubReleaseInfo
-	request, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+githubRepo+"/releases/latest", nil)
+	endpoint := "https://api.github.com/repos/" + githubRepo + "/releases/latest"
+	data, err := fetchURLBytesWithFallback(endpoint, "application/vnd.github+json", "baya/"+appVersion, 2<<20)
 	if err != nil {
-		return release, err
-	}
-	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("User-Agent", "baya/"+appVersion)
-	response, err := updateHTTPClient().Do(request)
-	if err != nil {
-		return release, fmt.Errorf("连接 GitHub 失败：%w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		return release, fmt.Errorf("读取 GitHub 最新 Release 失败：HTTP %d %s", response.StatusCode, strings.TrimSpace(string(body)))
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
-	if err != nil {
-		return release, err
-	}
-	if len(data) > 2<<20 {
-		return release, errors.New("GitHub Release 信息超过大小限制")
+		return release, fmt.Errorf("读取 GitHub 最新 Release 失败：%w", err)
 	}
 	if err := json.Unmarshal(data, &release); err != nil {
 		return release, fmt.Errorf("解析 GitHub Release 信息失败：%w", err)
@@ -140,6 +125,110 @@ func fetchLatestRelease() (githubReleaseInfo, error) {
 		return release, errors.New("GitHub 返回的 Release 缺少版本信息")
 	}
 	return release, nil
+}
+
+// fetchURLBytesWithFallback first uses Go's HTTPS stack, then retries with the
+// system curl binary when a device's CA bundle or TLS environment is incompatible.
+// Both paths keep HTTPS certificate verification enabled and enforce a response limit.
+func fetchURLBytesWithFallback(rawURL, accept, userAgent string, maxBytes int64) ([]byte, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return nil, errors.New("在线更新只允许使用 HTTPS 地址")
+	}
+	request, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("User-Agent", userAgent)
+	if accept != "" {
+		request.Header.Set("Accept", accept)
+	}
+
+	var goErr error
+	response, requestErr := updateHTTPClient().Do(request)
+	if requestErr != nil {
+		goErr = fmt.Errorf("Go HTTPS 请求失败：%w", requestErr)
+	} else {
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
+		closeErr := response.Body.Close()
+		switch {
+		case response.StatusCode != http.StatusOK:
+			goErr = fmt.Errorf("Go HTTPS 返回 HTTP %d：%s", response.StatusCode, strings.TrimSpace(string(body[:min(len(body), 4096)])))
+		case readErr != nil:
+			goErr = fmt.Errorf("Go HTTPS 读取响应失败：%w", readErr)
+		case int64(len(body)) > maxBytes:
+			goErr = fmt.Errorf("响应超过 %d 字节限制", maxBytes)
+		case closeErr != nil:
+			goErr = fmt.Errorf("Go HTTPS 关闭响应失败：%w", closeErr)
+		case len(body) == 0:
+			goErr = errors.New("Go HTTPS 响应为空")
+		default:
+			return body, nil
+		}
+	}
+
+	data, curlErr := downloadURLWithCurl(rawURL, accept, userAgent, maxBytes)
+	if curlErr != nil {
+		return nil, fmt.Errorf("%v；curl 备用方式失败：%w", goErr, curlErr)
+	}
+	return data, nil
+}
+
+func downloadURLWithCurl(rawURL, accept, userAgent string, maxBytes int64) ([]byte, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return nil, errors.New("curl 备用下载拒绝非 HTTPS 地址")
+	}
+	curlPath, err := exec.LookPath("curl")
+	if err != nil {
+		return nil, fmt.Errorf("系统未找到 curl：%w", err)
+	}
+	args := []string{
+		"--fail", "--location", "--silent", "--show-error",
+		"--max-time", "90", "--retry", "2",
+		"--proto", "=https", "--proto-redir", "=https",
+		"--user-agent", userAgent,
+	}
+	if accept != "" {
+		args = append(args, "--header", "Accept: "+accept)
+	}
+	args = append(args, rawURL)
+
+	command := exec.Command(curlPath, args...)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("创建 curl 输出管道失败：%w", err)
+	}
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	if err := command.Start(); err != nil {
+		return nil, fmt.Errorf("启动 curl 失败：%w", err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if readErr != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return nil, fmt.Errorf("读取 curl 输出失败：%w", readErr)
+	}
+	if int64(len(data)) > maxBytes {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return nil, fmt.Errorf("curl 响应超过 %d 字节限制", maxBytes)
+	}
+	if err := command.Wait(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if len(detail) > 1000 {
+			detail = detail[:1000]
+		}
+		if detail != "" {
+			return nil, fmt.Errorf("curl 退出失败：%w：%s", err, detail)
+		}
+		return nil, fmt.Errorf("curl 退出失败：%w", err)
+	}
+	if len(data) == 0 {
+		return nil, errors.New("curl 下载结果为空")
+	}
+	return data, nil
 }
 
 func releaseAssetURL(release githubReleaseInfo, name string) (string, error) {
@@ -162,28 +251,9 @@ func downloadReleaseAsset(release githubReleaseInfo, name string) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	request, err := http.NewRequest(http.MethodGet, assetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("User-Agent", "baya/"+appVersion)
-	response, err := updateHTTPClient().Do(request)
+	data, err := fetchURLBytesWithFallback(assetURL, "application/octet-stream", "baya/"+appVersion, maxUpdateBytes)
 	if err != nil {
 		return nil, fmt.Errorf("下载 %s 失败：%w", name, err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("下载 %s 失败：HTTP %d", name, response.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxUpdateBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("下载文件 %s 为空", name)
-	}
-	if int64(len(data)) > maxUpdateBytes {
-		return nil, fmt.Errorf("下载文件 %s 超过 128 MiB 限制", name)
 	}
 	return data, nil
 }
@@ -419,10 +489,10 @@ func (a *App) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	message := fmt.Sprintf("已下载 v%s 并通过 SHA256 与平台校验；程序即将重启。", remoteVersion)
+	message := fmt.Sprintf("已下载 v%s 并通过 SHA256 与平台校验，正在替换程序；页面将在几秒后自动刷新。", remoteVersion)
 	a.setUIMessage(message)
-	a.addLog("已准备 GitHub 更新 v%s，文件校验通过", remoteVersion)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	a.addLog("已准备 GitHub 更新 v%s，文件校验通过，开始替换程序", remoteVersion)
+	writeUpdatePendingPage(w, message)
 	go a.activateUpdateAfterResponse(executable, staged)
 }
 
@@ -468,18 +538,27 @@ func (a *App) handleUpdateUpload(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	message := fmt.Sprintf("文件 %s 已通过平台格式校验；程序即将重启。", filepath.Base(header.Filename))
+	message := fmt.Sprintf("文件 %s 已通过平台格式校验，正在替换程序；页面将在几秒后自动刷新。", filepath.Base(header.Filename))
 	a.setUIMessage(message)
-	a.addLog("已接收上传更新文件 %s，平台校验通过", filepath.Base(header.Filename))
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	a.addLog("已接收上传更新文件 %s，平台校验通过，开始替换程序", filepath.Base(header.Filename))
+	writeUpdatePendingPage(w, message)
 	go a.activateUpdateAfterResponse(executable, staged)
+}
+
+func writeUpdatePendingPage(w http.ResponseWriter, message string) {
+	setSecurityHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Refresh", "6; url=/")
+	escaped := html.EscapeString(message)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="6;url=/"><title>更新应用中</title></head><body style="font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em"><h2>正在应用更新</h2><p>%s</p><p>程序重启后页面会自动刷新；如果替换失败，返回面板后会显示具体原因。</p><p><a href="/">立即返回面板</a></p></body></html>`, escaped)
 }
 
 func (a *App) activateUpdateAfterResponse(executable, staged string) {
 	time.Sleep(1500 * time.Millisecond)
 	if err := activateStagedUpdate(executable, staged); err != nil {
 		_ = os.Remove(staged)
-		a.setUIMessage("更新未应用：" + err.Error())
+		message := "更新未应用：" + err.Error()
+		a.setUIMessage(message)
 		a.addLog("更新应用失败：%v", err)
 	}
 }

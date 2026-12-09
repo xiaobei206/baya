@@ -1,5 +1,5 @@
 {
-  "config_version": 1,
+  "config_version": 2,
   "web_addr": "0.0.0.0:12320",
   "endpoint": "http://www.jssz12320.cn/hrs/register_loadTimeList",
   "schedule_endpoint": "http://www.jssz12320.cn/hrs/load_doc_schedule",
@@ -13,6 +13,7 @@
   "quiet_start": "23:00",
   "quiet_end": "07:00",
   "quiet_interval_sec": 900,
+  "quiet_jitter_sec": 150,
   "tasks": [
     {
       "hosp_name": "请填写医院名称",
