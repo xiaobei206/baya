@@ -298,7 +298,7 @@ func TestParseSlotsOnsiteOverbookingRemainsRed(t *testing.T) {
 
 func TestParseSlotsUnknownIsNotNoSlots(t *testing.T) {
 	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/08", WorkType: "上午"}
-	_, _, err := parseSlots(`<html>unexpected login page</html>`, candidate)
+	_, _, err := parseSlots(`<html><head><script>var hidden = "not visible";</script><style>.x{display:none}</style></head><body><!-- no visible text --></body></html>`, candidate)
 	if !errors.Is(err, errUnexpectedBody) {
 		t.Fatalf("expected unknown response error, got %v", err)
 	}
