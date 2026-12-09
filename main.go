@@ -36,6 +36,7 @@ const (
 	appointmentURL  = "http://www.jssz12320.cn/hrs/step01"
 	maxResponseSize = 2 << 20
 	maxDiagnosticRunes = 4096
+	maxNoticeRunes = 1200
 )
 
 var (
