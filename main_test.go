@@ -237,7 +237,7 @@ func TestDashboardShowsVersionAndUpdateSettings(t *testing.T) {
 		t.Fatalf("dashboard status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, expected := range []string{"v1.0.2", "设置", "/update/check", "/update/upload", "multipart/form-data"} {
+	for _, expected := range []string{"v" + appVersion, "设置", "/update/check", "/update/upload", "multipart/form-data"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("dashboard missing %q", expected)
 		}
@@ -560,7 +560,7 @@ func TestLegacyV1ConfigWithoutJitterMigratesToV2(t *testing.T) {
 
 func TestUpdatePendingPageAutoRefreshesAndEscapesMessage(t *testing.T) {
 	rec := httptest.NewRecorder()
-	writeUpdatePendingPage(rec, "正在更新 <v1.0.2>")
+	writeUpdatePendingPage(rec, "正在更新 <v" + appVersion + ">")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pending page status = %d", rec.Code)
 	}
@@ -568,7 +568,7 @@ func TestUpdatePendingPageAutoRefreshesAndEscapesMessage(t *testing.T) {
 		t.Fatalf("Refresh header = %q, want automatic return to panel", rec.Header().Get("Refresh"))
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "content=\"6;url=/\"") || !strings.Contains(body, "&lt;v1.0.2&gt;") {
+	if !strings.Contains(body, "content=\"6;url=/\"") || !strings.Contains(body, "&lt;v"+appVersion+"&gt;") {
 		t.Fatalf("pending page missing auto-refresh or escaped message: %s", body)
 	}
 }
