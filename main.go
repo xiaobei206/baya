@@ -813,6 +813,38 @@ func normalizeSlotTime(value string) (string, error) {
 	return fmt.Sprintf("%02d:%02d", hour, minute), nil
 }
 
+// extractVisibleHTMLText provides a generic fallback for HTML responses whose
+// layout is unknown. It strips scripts, styles, comments, and markup; decodes
+// HTML entities; and returns visible text without hard-coded status keywords.
+func extractVisibleHTMLText(body string) string {
+	body = htmlScriptStyleRE.ReplaceAllString(body, " ")
+	body = htmlCommentRE.ReplaceAllString(body, " ")
+	body = htmlTagRE.ReplaceAllString(body, " ")
+	body = html.UnescapeString(body)
+	text := strings.Join(strings.Fields(body), " ")
+	runes := []rune(text)
+	if len(runes) > maxNoticeRunes {
+		text = string(runes[:maxNoticeRunes]) + "……（页面文字过长，已截断）"
+	}
+	return text
+}
+
+func websiteNoticeSlot(body string, candidate ScheduleCandidate) ([]AvailableSlot, int, bool) {
+	visibleText := extractVisibleHTMLText(body)
+	if visibleText == "" {
+		return nil, 0, false
+	}
+	key := strings.Join([]string{
+		candidate.HospName, candidate.DepartName, candidate.DoctorName,
+		candidate.WorkDate, candidate.WorkType, "website-notice",
+	}, "|")
+	return []AvailableSlot{{
+		Key: key, HospName: candidate.HospName, DepartName: candidate.DepartName,
+		DoctorName: candidate.DoctorName, WorkDate: candidate.WorkDate,
+		WorkType: candidate.WorkType, Status: "网站提示：" + visibleText,
+	}}, 1, true
+}
+
 func parseSlots(body string, candidate ScheduleCandidate) ([]AvailableSlot, int, error) {
 	if strings.Contains(body, "请重新登录") || strings.Contains(body, "无效操作") {
 		return nil, 0, errSessionExpired
