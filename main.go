@@ -35,6 +35,7 @@ const (
 	defaultScheduleEndpoint = "http://www.jssz12320.cn/hrs/load_doc_schedule"
 	appointmentURL  = "http://www.jssz12320.cn/hrs/step01"
 	maxResponseSize = 2 << 20
+	maxDiagnosticRunes = 4096
 )
 
 var (
@@ -521,6 +522,72 @@ type ScheduleCandidate struct {
 	Remark      string
 }
 
+// ScanWarning records one schedule whose detail response could not be parsed.
+// The candidate is skipped without treating it as a no-slot result.
+type ScanWarning struct {
+	Candidate ScheduleCandidate
+	Message   string
+	Response  string
+}
+
+// SlotResponseError keeps the raw server response available for diagnostics.
+type SlotResponseError struct {
+	Cause    error
+	Response string
+}
+
+func (e *SlotResponseError) Error() string {
+	if e.Cause == nil {
+		return errUnexpectedBody.Error()
+	}
+	return e.Cause.Error()
+}
+
+func (e *SlotResponseError) Unwrap() error { return e.Cause }
+
+func limitDiagnosticResponse(body string) string {
+	runes := []rune(body)
+	if len(runes) <= maxDiagnosticRunes {
+		return body
+	}
+	return string(runes[:maxDiagnosticRunes]) + "\n……（响应过长，后续内容已截断）"
+}
+
+func scheduleCandidateKey(candidate ScheduleCandidate) string {
+	return strings.Join([]string{
+		candidate.HospName, candidate.DepartName, candidate.DoctorName,
+		candidate.WorkDate, candidate.WorkType,
+	}, "|")
+}
+
+func slotCandidateKey(slot AvailableSlot) string {
+	return strings.Join([]string{
+		slot.HospName, slot.DepartName, slot.DoctorName,
+		slot.WorkDate, slot.WorkType,
+	}, "|")
+}
+
+func formatScanWarnings(warnings []ScanWarning) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "本轮有 %d 个时段未能核实，已跳过；这些时段不按无号处理。\n", len(warnings))
+	for i, warning := range warnings {
+		c := warning.Candidate
+		fmt.Fprintf(&b, "\n[%d] %s / %s / %s / %s：%s\n",
+			i+1, c.DoctorName, c.WorkDate, c.WorkType, c.DepartName, warning.Message)
+		if warning.Response != "" {
+			b.WriteString("服务器原始响应：\n")
+			b.WriteString(warning.Response)
+			if !strings.HasSuffix(warning.Response, "\n") {
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return b.String()
+}
+
 var (
 	inputTagRE     = regexp.MustCompile("(?is)<input\\b[^>]*>")
 	attrValueRE    = regexp.MustCompile("(?is)\\b([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
@@ -827,14 +894,20 @@ func (a *App) querySlots(cookie string, candidate ScheduleCandidate) ([]Availabl
 		return nil, 0, errors.New("号源明细响应超过 2 MiB，拒绝解析")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("号源明细返回 HTTP %d", resp.StatusCode)
+		cause := fmt.Errorf("号源明细返回 HTTP %d", resp.StatusCode)
+		return nil, 0, &SlotResponseError{Cause: cause, Response: limitDiagnosticResponse(string(bodyBytes))}
 	}
-	return parseSlots(string(bodyBytes), candidate)
+	slots, count, parseErr := parseSlots(string(bodyBytes), candidate)
+	if parseErr != nil {
+		return nil, 0, &SlotResponseError{Cause: parseErr, Response: limitDiagnosticResponse(string(bodyBytes))}
+	}
+	return slots, count, nil
 }
 
-func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[string]AvailableSlot, int, error) {
+func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[string]AvailableSlot, int, []ScanWarning, error) {
 	current := make(map[string]AvailableSlot)
 	requestCount := 0
+	warnings := make([]ScanWarning, 0)
 	loc := chinaLocation()
 	now := time.Now().In(loc)
 	startDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
@@ -849,22 +922,36 @@ func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[s
 			weekth := 1 + weekOffset
 			for pageNum := 1; pageNum <= 100; pageNum++ {
 				candidates, totalPages, err := a.querySchedulePage(cookie, task, weekth, pageNum)
-				if err != nil {
-					return nil, requestCount, fmt.Errorf("%s / weekth=%d / page=%d: %w", task.DoctorName, weekth, pageNum, err)
-				}
 				requestCount++
+				if err != nil {
+					return nil, requestCount, warnings, fmt.Errorf("%s / weekth=%d / page=%d: %w", task.DoctorName, weekth, pageNum, err)
+				}
 				for _, candidate := range candidates {
 					d, _ := time.ParseInLocation("2006/01/02", candidate.WorkDate, chinaLocation())
 					if d.Before(startDate) || d.After(endDate) {
 						continue
 					}
-					slots, _, err := a.querySlots(cookie, candidate)
-					if err != nil {
-						return nil, requestCount, fmt.Errorf("%s / %s / %s: %w", candidate.DoctorName, candidate.WorkDate, candidate.WorkType, err)
-					}
+					slots, _, slotErr := a.querySlots(cookie, candidate)
 					requestCount++
-					for _, slot := range slots {
-						current[slot.Key] = slot
+					if slotErr != nil {
+						// An expired session invalidates the whole round. Other detail
+						// failures are isolated to this candidate so later dates continue.
+						if errors.Is(slotErr, errSessionExpired) {
+							return nil, requestCount, warnings, fmt.Errorf("%s / %s / %s: %w", candidate.DoctorName, candidate.WorkDate, candidate.WorkType, slotErr)
+						}
+						warning := ScanWarning{
+							Candidate: candidate,
+							Message:   slotErr.Error(),
+						}
+						var responseErr *SlotResponseError
+						if errors.As(slotErr, &responseErr) {
+							warning.Response = responseErr.Response
+						}
+						warnings = append(warnings, warning)
+					} else {
+						for _, slot := range slots {
+							current[slot.Key] = slot
+						}
 					}
 					if gapMs > 0 {
 						time.Sleep(time.Duration(gapMs) * time.Millisecond)
@@ -882,7 +969,7 @@ func (a *App) runRound(cookie string, tasks []Task, daysAhead, gapMs int) (map[s
 			}
 		}
 	}
-	return current, requestCount, nil
+	return current, requestCount, warnings, nil
 }
 
 func (a *App) currentConfig() Config {
@@ -1014,6 +1101,7 @@ func availableMailSubject(slot AvailableSlot) string {
 
 func (a *App) monitor(ctx context.Context) {
 	known := make(map[string]bool)
+	knownCandidates := make(map[string]string)
 	baselineSet := false
 	consecutiveErrors := 0
 	netAlertSent := false
@@ -1023,7 +1111,12 @@ func (a *App) monitor(ctx context.Context) {
 			initialSlots := append([]AvailableSlot(nil), a.lastSlots...)
 			a.mu.RUnlock()
 			if len(initialSlots) > 0 {
-				for _, slot := range initialSlots { if slot.Available { known[slot.Key] = true } }
+				for _, slot := range initialSlots {
+					if slot.Available {
+						known[slot.Key] = true
+						knownCandidates[slot.Key] = slotCandidateKey(slot)
+					}
+				}
 				baselineSet = true
 			}
 		}
@@ -1067,7 +1160,7 @@ func (a *App) monitor(ctx context.Context) {
 		}
 
 		a.scanMu.Lock()
-		current, scanned, err := a.runRound(cookie, tasks, daysAhead, gap)
+		current, scanned, warnings, err := a.runRound(cookie, tasks, daysAhead, gap)
 		a.scanMu.Unlock()
 		a.mu.RLock()
 		currentCookie := a.cfg.Cookie
@@ -1120,20 +1213,45 @@ func (a *App) monitor(ctx context.Context) {
 			a.mu.RUnlock()
 			newSlots := make([]AvailableSlot, 0)
 			knownNow := make(map[string]bool)
+			knownCandidatesNow := make(map[string]string)
+			unverifiedCandidates := make(map[string]bool)
+			for _, warning := range warnings {
+				unverifiedCandidates[scheduleCandidateKey(warning.Candidate)] = true
+			}
 			availableCount := 0
 			for key, slot := range current {
 				if slot.Available {
 					availableCount++
 					knownNow[key] = true
+					knownCandidatesNow[key] = slotCandidateKey(slot)
 					if (!baselineSet || !known[key]) && !manualKeys[key] { newSlots = append(newSlots, slot) }
 				}
 			}
+			// Preserve the previous availability baseline for candidates skipped
+			// this round; otherwise a temporary unknown response could create a
+			// false "new slot" alert when that candidate becomes readable again.
+			for key := range known {
+				candidateKey := knownCandidates[key]
+				if unverifiedCandidates[candidateKey] {
+					knownNow[key] = true
+					knownCandidatesNow[key] = candidateKey
+				}
+			}
 			known = knownNow
+			knownCandidates = knownCandidatesNow
 			baselineSet = true
 			allSlots := sortedSlots(current)
 			summary := fmt.Sprintf("已完成 %d 次接口请求，查询到 %d 个时段，可预约 %d 个", scanned, len(allSlots), availableCount)
+			if len(warnings) > 0 {
+				summary += fmt.Sprintf("；另有 %d 个时段未核实，已跳过", len(warnings))
+			}
+			status := "运行中"
+			if len(warnings) > 0 {
+				status = "部分完成（有时段未核实）"
+				a.addLog("本轮存在未核实时段；已跳过并继续查询其他日期。\n%s", formatScanWarnings(warnings))
+			}
 			a.mu.Lock()
-			a.status = "运行中"
+			a.status = status
 			a.lastCheckAt = time.Now()
 			a.lastSummary = summary
 			a.lastSlots = allSlots
@@ -1142,7 +1260,13 @@ func (a *App) monitor(ctx context.Context) {
 			if len(newSlots) > 0 {
 				newSlots = sortedSlotSlice(newSlots)
 				a.addLog("发现 %d 个新开放时段", len(newSlots))
-				a.notify(smtpCfg, barkURL, availableMailSubject(newSlots[0]), formatSlots(newSlots))
+				notificationBody := formatSlots(newSlots)
+				if len(warnings) > 0 {
+					notificationBody += "\n\n" + formatScanWarnings(warnings)
+				}
+				a.notify(smtpCfg, barkURL, availableMailSubject(newSlots[0]), notificationBody)
+			} else if len(warnings) > 0 {
+				a.addLog("巡检部分完成：%s；本轮不宣称无新增号源", summary)
 			} else {
 				a.addLog("巡检完成：%s；无新增号源", summary)
 			}
@@ -1402,7 +1526,7 @@ func (a *App) runManualCheck(values url.Values) string {
 	}
 
 	a.scanMu.Lock()
-	current, requestCount, scanErr := a.runRound(cfg.Cookie, cfg.Tasks, cfg.DaysAhead, cfg.RequestGapMs)
+	current, requestCount, warnings, scanErr := a.runRound(cfg.Cookie, cfg.Tasks, cfg.DaysAhead, cfg.RequestGapMs)
 	a.scanMu.Unlock()
 	if scanErr != nil {
 		message := "手动巡检未完成：" + scanErr.Error()
@@ -1422,12 +1546,20 @@ func (a *App) runManualCheck(values url.Values) string {
 	slots := sortedSlots(current)
 	available := countAvailable(slots)
 	summary := fmt.Sprintf("手动巡检完成：%d 次接口请求，查询到 %d 个时段，其中可预约 %d 个", requestCount, len(slots), available)
+	status := "手动巡检完成"
+	if len(warnings) > 0 {
+		summary += fmt.Sprintf("；另有 %d 个时段未核实，已跳过", len(warnings))
+		status = "手动巡检部分完成（有时段未核实）"
+	}
 	a.mu.Lock()
 	a.lastSlots, a.lastCheckAt, a.lastSummary = slots, time.Now(), summary
 	a.lastSlotsManual = true
-	a.status, a.uiMessage = "手动巡检完成", summary
+	a.status, a.uiMessage = status, summary
 	a.mu.Unlock()
 	a.addLog("%s", summary)
+	if len(warnings) > 0 {
+		a.addLog("未核实时段已跳过，服务器原始响应如下：\n%s", formatScanWarnings(warnings))
+	}
 	a.wake()
 
 	subject := fmt.Sprintf("[12320手动巡检]%s %s %s", cfg.Tasks[0].HospName, cfg.Tasks[0].DepartName, time.Now().In(chinaLocation()).Format("2006/01/02"))
@@ -1435,7 +1567,11 @@ func (a *App) runManualCheck(values url.Values) string {
 		for _, slot := range slots { if slot.Available { subject = availableMailSubject(slot); break } }
 	}
 	body := formatSlots(slots)
-	if available == 0 { body = "本次手动巡检已完整完成，没有可预约时段。\n\n" + body }
+	if len(warnings) > 0 {
+		body = "本次手动巡检部分完成。以下时段未能核实，已跳过，不按无号处理。\n\n" + body + "\n\n" + formatScanWarnings(warnings)
+	} else if available == 0 {
+		body = "本次手动巡检已完整完成，没有可预约时段。\n\n" + body
+	}
 	if cfg.SMTP.Enabled && cfg.SMTP.Username != "" && cfg.SMTP.AuthCode != "" && len(cfg.SMTP.To) > 0 {
 		if mailErr := sendEmail(cfg.SMTP, subject, body); mailErr != nil {
 			a.addLog("手动巡检邮件发送失败：%v", mailErr)

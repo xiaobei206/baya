@@ -72,6 +72,97 @@ func TestParseSlotsAvailabilityAndSessionExpiry(t *testing.T) {
 	}
 }
 
+func TestRunRoundSkipsUnknownSlotResponseAndContinues(t *testing.T) {
+	today := time.Now().In(chinaLocation())
+	date1 := today.AddDate(0, 0, 1).Format("2006/01/02")
+	date2 := today.AddDate(0, 0, 3).Format("2006/01/02")
+	stopBody := `<table class="tableB"><tbody><tr><td colspan="2"><font color="red">此排班已停诊</font></td></tr></tbody></table>`
+	scheduleBody := strings.ReplaceAll(`<table id="pipetable">
+<tr><td><input onclick="loadTimeList(this,'测试医院','测试科室','测试医生','下午','DATE1','0.0','0.0','15.0','')"/></td></tr>
+<tr><td><input onclick="loadTimeList(this,'测试医院','测试科室','测试医生','下午','DATE2','0.0','0.0','15.0','')"/></td></tr>
+</table>`, "DATE1", date1)
+	scheduleBody = strings.ReplaceAll(scheduleBody, "DATE2", date2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/schedule":
+			w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			_, _ = w.Write([]byte(scheduleBody))
+		case "/detail":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse detail form: %v", err)
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			if r.Form.Get("workDate") == date1 {
+				_, _ = w.Write([]byte(stopBody))
+				return
+			}
+			_, _ = w.Write([]byte(`<div class="tc_box"><img onmouseover="upMessage('14:00','14:30','4','1')"/></div>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfg := defaultConfig()
+	cfg.ScheduleEndpoint = server.URL + "/schedule"
+	cfg.Endpoint = server.URL + "/detail"
+	app := newApp(t.TempDir()+"/config.json", cfg)
+	task := Task{HospName: "测试医院", DepartName: "测试科室", DoctorName: "测试医生", RegType: 2}
+
+	slots, requests, warnings, err := app.runRound("JSESSIONID=test", []Task{task}, 7, 0)
+	if err != nil {
+		t.Fatalf("runRound should continue after one unknown detail response: %v", err)
+	}
+	if requests != 3 {
+		t.Fatalf("expected schedule + two detail requests, got %d", requests)
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("expected one isolated warning, got %+v", warnings)
+	}
+	if warnings[0].Candidate.WorkDate != date1 || warnings[0].Candidate.WorkType != "下午" {
+		t.Fatalf("warning should identify the skipped candidate: %+v", warnings[0])
+	}
+	if !strings.Contains(warnings[0].Response, "此排班已停诊") || warnings[0].Response != stopBody {
+		t.Fatalf("expected original stop response in warning, got %q", warnings[0].Response)
+	}
+	if len(slots) != 1 {
+		t.Fatalf("valid later date should still be collected: %+v", slots)
+	}
+	for _, slot := range slots {
+		if slot.WorkDate != date2 || !slot.Available {
+			t.Fatalf("unexpected surviving slot: %+v", slot)
+		}
+	}
+	if !strings.Contains(formatScanWarnings(warnings), stopBody) {
+		t.Fatal("formatted warning must include the server's original response")
+	}
+}
+
+func TestRunRoundStillStopsWhenSessionExpires(t *testing.T) {
+	tomorrow := time.Now().In(chinaLocation()).AddDate(0, 0, 1).Format("2006/01/02")
+	scheduleBody := strings.ReplaceAll(`<table id="pipetable"><tr><td><input onclick="loadTimeList(this,'测试医院','测试科室','测试医生','下午','DATE','0.0','0.0','15.0','')"/></td></tr></table>`, "DATE", tomorrow)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/schedule" {
+			_, _ = w.Write([]byte(scheduleBody))
+			return
+		}
+		_, _ = w.Write([]byte("<div>请重新登录</div>"))
+	}))
+	defer server.Close()
+
+	cfg := defaultConfig()
+	cfg.ScheduleEndpoint = server.URL + "/schedule"
+	cfg.Endpoint = server.URL + "/detail"
+	app := newApp(t.TempDir()+"/config.json", cfg)
+	task := Task{HospName: "测试医院", DepartName: "测试科室", DoctorName: "测试医生", RegType: 2}
+	_, _, _, err := app.runRound("JSESSIONID=test", []Task{task}, 7, 0)
+	if !errors.Is(err, errSessionExpired) {
+		t.Fatalf("session expiry must still abort the round, got %v", err)
+	}
+}
+
 func TestParseSlotsNormalizesJavascriptDateTimeStrings(t *testing.T) {
 	candidate := ScheduleCandidate{HospName: "医院", DepartName: "科室", DoctorName: "医生", WorkDate: "2026/12/07", WorkType: "下午"}
 	body := `<div class="tc_box"><img onmouseover="upMessage('Thu Jan 01 13:30:00 CST 1970','Thu Jan 01 14:00:00 CST 1970','4','4')"/></div>`
