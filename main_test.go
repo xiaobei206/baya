@@ -322,8 +322,9 @@ func TestQuietSchedulePauseAndQuarterHourly(t *testing.T) {
 	wait := plannedWait(cfg, night)
 	if wait < 5*time.Hour || wait > 7*time.Hour { t.Fatalf("pause should wait until morning, got %v", wait) }
 	cfg.QuietMode, cfg.QuietIntervalSec = "hourly", 900
+	cfg.QuietJitterSec = 0 // This test checks fixed-interval behavior; jitter has its own range test.
 	wait = plannedWait(cfg, night)
-	if wait < 14*time.Minute || wait > 16*time.Minute { t.Fatalf("night mode should wait about 15 minutes, got %v", wait) }
+	if wait != 15*time.Minute { t.Fatalf("zero-jitter night mode should wait exactly 15 minutes, got %v", wait) }
 }
 
 func TestParseClockMinutes(t *testing.T) {
